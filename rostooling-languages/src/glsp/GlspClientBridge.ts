@@ -183,6 +183,8 @@ export interface RosTextEditsResult {
   baseText: string;
   newText: string;
   edits: { offset: number; length: number; text: string }[];
+  /** Syntax errors of `newText`; empty when it parses (absent from older servers). */
+  syntaxErrors?: string[];
 }
 
 /** One model file as described by the Java server's `requestRosIndex` action. */
@@ -650,6 +652,7 @@ export class GlspClientBridge {
       baseText: String(action.baseText ?? ''),
       newText: String(action.newText ?? ''),
       edits: (action.edits as RosTextEditsResult['edits']) || [],
+      syntaxErrors: (action.syntaxErrors as string[]) || [],
     };
   }
 

@@ -106,6 +106,37 @@ suite('MCP semantic .ros2 package tools', function () {
     }
   });
 
+  test('writes names with / ~ . so that they parse, and never writes a model that does not', async () => {
+    const file = path.join(dir, 'same.ros2');
+    await ok('ros2_add_artifact', { package_path: file, package_name: 'same', artifact_name: 'same' });
+    for (const name of ['/hand/cmd', '~/state', "'/pre/quoted'"]) {
+      await ok('ros2_add_interface', {
+        package_path: file,
+        artifact: 'same',
+        kind: 'pub',
+        name,
+        type: 'std_msgs/msg/String',
+        qos: { depth: '5' },
+      });
+    }
+    await ok('ros2_add_parameter', {
+      package_path: file,
+      artifact: 'same',
+      name: 'align_depth.enable',
+      type: 'Boolean',
+      value: 'true',
+    });
+    const text = fs.readFileSync(file, 'utf-8');
+    assert.strictEqual(text.split('depth: 5').length - 1, 3, text);
+    assert.ok(text.includes('"align_depth.enable":'), text);
+
+    const broken = text.replace('"/hand/cmd":', '/hand/cmd:');
+    fs.writeFileSync(file, broken);
+    const out = await call('ros2_remove_element', { package_path: file, element: 'same.align_depth.enable' });
+    assert.strictEqual(out.success, false, JSON.stringify(out));
+    assert.strictEqual(fs.readFileSync(file, 'utf-8'), broken);
+  });
+
   test('builds, mutates, validates .ros, .ros2 and .rossystem packages end-to-end without hand-written DSL text', async () => {
     const rosPath = path.join(dir, 'warehouse_msgs.ros');
     assert.ok(!fs.existsSync(rosPath));

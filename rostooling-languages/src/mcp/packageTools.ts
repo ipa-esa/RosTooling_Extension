@@ -222,6 +222,11 @@ async function applyQosFields(
 // Tool implementations (exported for tests and other hosts)
 // ---------------------------------------------------------------------------
 
+/** A name passed with quotes of its own names the same element as the bare name. */
+function unquoteName(name: string): string {
+  return /^(["']).+\1$/.test(name) ? name.slice(1, -1) : name;
+}
+
 export async function addArtifact(
   bridge: Bridge,
   p: {
@@ -276,7 +281,7 @@ export async function addArtifact(
         value: String(p.lifecycle),
       });
     }
-    const { changed, graph, markers } = await commitModel(bridge, s);
+    const { changed, graph, markers } = await commitModel(bridge, s, { allowIncomplete: isLibrary });
     const createdArt = findArtifactElement(graph, p.artifact_name);
     const m = summarizeMarkers(markers);
     if (!createdArt && !isLibrary) {
@@ -488,6 +493,7 @@ export async function addInterface(
     qos?: QosInput;
   }
 ): Promise<ToolOutcome> {
+  p = { ...p, name: unquoteName(p.name) };
   return withPackage(bridge, p.package_path, true, async (s) => {
     const art = findArtifactElement(s.graph, p.artifact);
     if (!art) {
@@ -559,6 +565,7 @@ export async function addParameter(
     namespace?: string;
   }
 ): Promise<ToolOutcome> {
+  p = { ...p, name: unquoteName(p.name) };
   return withPackage(bridge, p.package_path, true, async (s) => {
     const art = findArtifactElement(s.graph, p.artifact);
     if (!art) {
