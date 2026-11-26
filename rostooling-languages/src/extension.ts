@@ -314,8 +314,9 @@ export async function activate(context: ExtensionContext) {
     let startLanguageClientImpl: () => Promise<void> = async () => undefined;
     const restartLanguageAndGlspServers = async (): Promise<void> => {
         outputChannel.appendLine('[Plugins] Restarting RosTooling LSP and GLSP servers...');
-        await GlspClientBridge.getInstance().dispose().catch((err) => {
-            outputChannel.appendLine(`[Plugins] Warning while disposing GLSP bridge: ${err}`);
+        // Keeps the sessions of open editors; they are set up again on the new server.
+        await GlspClientBridge.getInstance().disconnect().catch((err) => {
+            outputChannel.appendLine(`[Plugins] Warning while disconnecting GLSP bridge: ${err}`);
         });
         const previousClient = lc;
         isLspReady = false;
@@ -327,6 +328,12 @@ export async function activate(context: ExtensionContext) {
             }
         }
         await startLanguageClientImpl();
+        if (isLspReady) {
+            // Reconnecting now makes open editors re-read their models from the new server.
+            await GlspClientBridge.getInstance().ensureConnected().catch((err) => {
+                outputChannel.appendLine(`[Plugins] Warning while reconnecting GLSP bridge: ${err}`);
+            });
+        }
     };
 
     const refreshTreeView = () => {

@@ -107,7 +107,8 @@ export class RosCustomEditorProvider implements vscode.CustomTextEditorProvider 
   /** (Re)builds the catalogue index through the Java server and caches it for new editors. */
   public async refreshCatalogues(
     docFilePath?: string
-  ): Promise<{ nodeIndex: Record<string, unknown>; typeIndex: Record<string, unknown> }> {
+  ): Promise<{ nodeIndex: Record<string, unknown>; typeIndex: Record<string, unknown>; error?: string }> {
+    let error: string | undefined;
     if (!this.catalogueManager) {
       this.initCatalogueManager();
     }
@@ -124,14 +125,35 @@ export class RosCustomEditorProvider implements vscode.CustomTextEditorProvider 
         this.typeIndex = { types: catIndex.types, sources: catIndex.sources };
       } catch (e) {
         console.warn('Failed to index RosTooling catalogue via GLSP server:', e);
+        error = e instanceof Error ? e.message : String(e);
       }
     }
-    return { nodeIndex: this.nodeIndex || {}, typeIndex: this.typeIndex || {} };
+    return { nodeIndex: this.nodeIndex || {}, typeIndex: this.typeIndex || {}, error };
+  }
+
+  /** Re-indexes, updates the editor's catalogue and tells the user how that went. */
+  private async refreshAndReport(
+    docFilePath: string,
+    post: (msg: unknown) => void,
+    successMessage?: string
+  ): Promise<void> {
+    const updated = await this.refreshCatalogues(docFilePath);
+    post({ type: 'updateCatalogue', nodeCatalog: updated.nodeIndex, typeCatalog: updated.typeIndex });
+    if (updated.error) {
+      void vscode.window.showWarningMessage(
+        `RosTooling: the catalogue could not be refreshed and may be out of date: ${updated.error}`
+      );
+    } else if (successMessage) {
+      void vscode.window.showInformationMessage(successMessage);
+    }
   }
 
   private ensureCatalogues(docFilePath?: string): Promise<void> {
     if (!this.catalogueLoad) {
-      this.catalogueLoad = this.refreshCatalogues(docFilePath).then(() => undefined);
+      this.catalogueLoad = this.refreshCatalogues(docFilePath).then((result) => {
+        // A failed load is tried again by the next editor.
+        if (result.error) this.catalogueLoad = null;
+      });
     }
     return this.catalogueLoad;
   }
@@ -655,11 +677,12 @@ export class RosCustomEditorProvider implements vscode.CustomTextEditorProvider 
             async (progress) => {
               if (!this.catalogueManager) return;
               const res = await this.catalogueManager.syncRepositories(true, (step) => progress.report({ message: step }));
-              const updated = await this.refreshCatalogues(fileName);
-              post({ type: 'updateCatalogue', nodeCatalog: updated.nodeIndex, typeCatalog: updated.typeIndex });
-              if (res.success) {
-                vscode.window.showInformationMessage('RosTooling: Catalogue updated with latest models.');
-              } else if (res.errors.length > 0) {
+              await this.refreshAndReport(
+                fileName,
+                post,
+                res.success ? 'RosTooling: Catalogue updated with latest models.' : undefined
+              );
+              if (!res.success && res.errors.length > 0) {
                 vscode.window.showWarningMessage(`RosTooling: Catalogue updated with some notices: ${res.errors.join(', ')}`);
               }
             }
@@ -676,9 +699,7 @@ export class RosCustomEditorProvider implements vscode.CustomTextEditorProvider 
           });
           if (selected && selected.length > 0 && this.catalogueManager) {
             for (const uri of selected) this.catalogueManager.addCustomFolder(uri.fsPath);
-            const updated = await this.refreshCatalogues(fileName);
-            post({ type: 'updateCatalogue', nodeCatalog: updated.nodeIndex, typeCatalog: updated.typeIndex });
-            vscode.window.showInformationMessage(`Added ${selected.length} folder(s) to RosTooling Catalogue.`);
+            await this.refreshAndReport(fileName, post, `Added ${selected.length} folder(s) to RosTooling Catalogue.`);
           }
           break;
         }
@@ -686,9 +707,7 @@ export class RosCustomEditorProvider implements vscode.CustomTextEditorProvider 
         case 'removeCatalogueFolder': {
           if (msg.folderId && this.catalogueManager) {
             this.catalogueManager.removeCustomFolder(msg.folderId);
-            const updated = await this.refreshCatalogues(fileName);
-            post({ type: 'updateCatalogue', nodeCatalog: updated.nodeIndex, typeCatalog: updated.typeIndex });
-            vscode.window.showInformationMessage('Folder removed from RosTooling Catalogue.');
+            await this.refreshAndReport(fileName, post, 'Folder removed from RosTooling Catalogue.');
           }
           break;
         }
@@ -715,8 +734,12 @@ export class RosCustomEditorProvider implements vscode.CustomTextEditorProvider 
       }
     });
 
+    // A replaced server connection (restart, crash) -> re-read the model so the view is current.
+    const reconnectSubscription = glspBridge.onDidReconnect(() => void reloadFromDocument());
+
     webviewPanel.onDidDispose(() => {
       disposed = true;
+      reconnectSubscription.dispose();
       if (debounce) clearTimeout(debounce);
       void glspBridge.disposeSession(hostClientId);
       if (diagramClientId) void glspBridge.disposeSession(diagramClientId);

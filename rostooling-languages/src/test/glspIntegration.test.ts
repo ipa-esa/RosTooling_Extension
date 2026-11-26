@@ -204,6 +204,52 @@ suite('GLSP Integration (Block 4 gate)', function () {
     assert.strictEqual(sys?.system?.name, 'inspection_system');
   });
 
+  /** Drops the socket underneath the bridge, as a server restart or crash would. */
+  async function dropConnection(): Promise<void> {
+    (bridge as unknown as { socket: { destroy(): void } }).socket.destroy();
+    const state = bridge as unknown as { connection: unknown };
+    for (let i = 0; state.connection && i < 100; i++) await new Promise((r) => setTimeout(r, 50));
+    assert.strictEqual(state.connection, null, 'the bridge notices the closed connection');
+  }
+
+  test('the catalogue index still answers after the connection was replaced', async () => {
+    const files = [path.join(dir, 'inspection_nodes.ros2')];
+    assert.strictEqual((await bridge.requestRosIndex(files)).length, 1);
+    await dropConnection();
+    assert.strictEqual((await bridge.requestRosIndex(files, 15000)).length, 1);
+  });
+
+  test('an open editor session keeps its unsaved model across a replaced connection', async () => {
+    const file = path.join(dir, 'inspection_system.rossystem');
+    const unsaved = fs.readFileSync(file, 'utf-8').replace('    safety_mgr: # safety supervisor instance', '    safety_mgr: # unsaved edit');
+    await bridge.openSession('it_reconnect', file);
+    await bridge.reloadModel('it_reconnect', file, unsaved);
+    await dropConnection();
+    await bridge.dispatchAction('it_reconnect', {
+      kind: 'createNode', isOperation: true, elementTypeId: 'node:ros-node',
+      args: { nodeName: 'detector_c', from: 'inspection_nodes.ai_defect_detector' },
+    });
+    const res = await bridge.requestTextEdits('it_reconnect', 15000);
+    assert.strictEqual(res.baseText, unsaved);
+    assert.ok(res.newText.includes('detector_c:'), res.newText);
+    await bridge.disposeSession('it_reconnect');
+  });
+
+  test('a planned disconnect keeps editor sessions and announces the new connection', async () => {
+    const file = path.join(dir, 'inspection_system.rossystem');
+    await bridge.openSession('it_restart', file);
+    let reconnects = 0;
+    const listener = bridge.onDidReconnect(() => reconnects++);
+    await bridge.disconnect();
+    const markers = await bridge.requestMarkers('it_restart');
+    assert.ok(Array.isArray(markers));
+    const graph = await bridge.reloadModel('it_restart', file);
+    assert.ok(findAll(graph, (e) => e.type === 'node:ros-node').length >= 3);
+    assert.strictEqual(reconnects, 1);
+    listener.dispose();
+    await bridge.disposeSession('it_restart');
+  });
+
   test('view data: one versioned format carries bases, libraries, slots and blocks to the GUI', async () => {
     const pkgFile = path.join(dir, 'view_pkg.ros2');
     fs.writeFileSync(pkgFile, [
