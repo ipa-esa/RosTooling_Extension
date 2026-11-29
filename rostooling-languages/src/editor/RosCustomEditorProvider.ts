@@ -402,6 +402,15 @@ export class RosCustomEditorProvider implements vscode.CustomTextEditorProvider 
       const result = await glspBridge.requestTextEdits(clientId);
       serverText = result.newText;
       if (result.edits.length === 0) return true;
+      if (result.syntaxErrors?.length) {
+        void vscode.window.showErrorMessage(
+          `RosTooling: the edit was not applied because the model would not parse (${result.syntaxErrors.join('; ')}). ` +
+            'If the file already has syntax errors, fix them first.'
+        );
+        serverText = null;
+        await reloadFromDocument();
+        return false;
+      }
       if (document.getText() !== result.baseText) {
         // The buffer changed while the server computed the edits: re-sync instead of guessing.
         void vscode.window.showWarningMessage('RosTooling: the document changed during a diagram edit; the edit was not applied.');

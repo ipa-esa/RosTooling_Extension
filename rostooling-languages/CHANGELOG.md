@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Unified prune-before-write file ordering across extension and MCP generation commands and restricted `deletePrunedFiles` strictly to `config/<plugin-folder>/`, `launch/<plugin-folder>/`, and `plugins/<plugin-folder>/`.
   - Propagated plugin generation warnings (including preserved user-owned `setup.py` warnings) through MCP and extension outputs.
   - Updated the bundled Java language/GLSP server to RosTooling 3.6.0 (including plugin SPI support and Xtext `STRING` escaping in GLSP parameter serialization).
+
+### Fixed
+- **Models that would not parse**: the MCP tools and the visual editor no longer write an edit whose result would not parse; they report the syntax errors instead.
+
 ## [2.5.1] - 2026-11-18
 
 ### Fixed
