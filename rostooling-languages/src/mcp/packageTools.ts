@@ -559,7 +559,8 @@ export async function addParameter(
     package_path: string;
     artifact: string;
     name: string;
-    type: 'String' | 'Integer' | 'Double' | 'Boolean' | 'Base64' | 'Array';
+    /** String, Integer, Double, Boolean, Base64, Array or Array[<element type>]. */
+    type: string;
     default_value?: string;
     value?: string;
     namespace?: string;
@@ -602,7 +603,7 @@ export async function addParameter(
         elementId: paramRef,
         property: 'value',
         value: p.value,
-        valueType: p.type,
+        valueType: p.type.startsWith('Array') ? 'Array' : p.type,
       });
     }
     const { changed, graph, markers } = await commitModel(bridge, s);
@@ -610,7 +611,10 @@ export async function addParameter(
     const createdParam = afterArt ? parseParameters(afterArt).find((param) => param.name === p.name) : undefined;
     const m = summarizeMarkers(markers);
     if (!afterArt || !createdParam) {
-      return failOutcome(s, `Parameter '${paramRef}' was not created.`, m);
+      const hint = p.default_value
+        ? ` Check that default_value '${p.default_value}' is a ${p.type} literal (an array takes a non-empty list such as [1.0, 2.0]).`
+        : '';
+      return failOutcome(s, `Parameter '${paramRef}' was not created.${hint}`, m);
     }
     return {
       success: m.errors.length === 0,
@@ -691,15 +695,19 @@ export async function setPackageProperty(
 }
 
 function resolveRemovableId(graph: GGraph, target: string): string | undefined {
-  const dot = Math.max(target.lastIndexOf('.'), target.lastIndexOf('/'));
-  if (dot > 0 && dot < target.length - 1) {
-    const head = target.slice(0, dot);
-    const tail = target.slice(dot + 1);
-    const art = findArtifactElement(graph, head);
-    if (art) {
-      const iface = parseInterfaces(art).find((i) => i.name === tail);
+  // "<owner>.<member>": names may contain '.' and '/' themselves, so every split is tried.
+  const splits: [string, string][] = [];
+  for (let i = target.length - 2; i > 0; i--) {
+    if (target[i] === '.' || target[i] === '/') {
+      splits.push([target.slice(0, i), unquoteName(target.slice(i + 1))]);
+    }
+  }
+  for (const [head, tail] of splits) {
+    const owner = findArtifactElement(graph, head);
+    if (owner) {
+      const iface = parseInterfaces(owner).find((i) => i.name === tail);
       if (iface) return iface.id;
-      const param = parseParameters(art).find((pr) => pr.name === tail);
+      const param = parseParameters(owner).find((pr) => pr.name === tail);
       if (param) return param.id;
     }
   }
@@ -714,9 +722,7 @@ function resolveRemovableId(graph: GGraph, target: string): string | undefined {
       name: string;
       sections: { name: string; fields: { id: string; name: string }[] }[];
     }>(pkg.args?.specsJson);
-    if (dot > 0 && dot < target.length - 1) {
-      const head = target.slice(0, dot);
-      const tail = target.slice(dot + 1);
+    for (const [head, tail] of splits) {
       const sp = specs.find((x) => x.name === head);
       const fld = sp?.sections.flatMap((sec) => sec.fields).find((f) => f.name === tail);
       if (fld) return fld.id;
@@ -949,8 +955,16 @@ export function registerPackageTools(
       package_path: packagePath,
       artifact: z.string().describe('Artifact or node name in the .ros2 model.'),
       name: z.string().describe('Parameter name, e.g. "frame_id".'),
-      type: z.enum(['String', 'Integer', 'Double', 'Boolean', 'Base64', 'Array']).describe('Parameter data type.'),
-      default_value: z.string().optional().describe('Optional default value literal (emits default: inside type:).'),
+      type: z
+        .string()
+        .regex(/^(String|Integer|Double|Boolean|Base64|Array(\s*\[\s*(String|Integer|Double|Boolean)\s*\])?)$/)
+        .describe(
+          'Parameter data type: String, Integer, Double, Boolean, Base64, Array or Array[String|Integer|Double|Boolean]. A bare Array takes its element type from default_value, else String.'
+        ),
+      default_value: z
+        .string()
+        .optional()
+        .describe('Optional default value literal (emits default: inside type:); for an array a list such as "[1.0, 2.0]".'),
       value: z.string().optional().describe('Optional explicit value: literal.'),
       namespace: z.string().optional().describe('Optional parameter namespace (ns:).'),
     },

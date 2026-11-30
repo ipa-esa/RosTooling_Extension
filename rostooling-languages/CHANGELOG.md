@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Models that would not parse**: the MCP tools and the visual editor no longer write an edit whose result would not parse; they report the syntax errors instead.
+- **Removing names with `/` or `.`**: `ros2_remove_element` removes interfaces and parameters whose names contain `/` or `.`.
+- **Array parameters**: `ros2_add_parameter` takes `Array[Double]` and the like, writes the default (a bare `Array` takes its element type from it) and fails when the default does not fit, instead of writing `Array [ String ]` without it.
 - **Diagram export of systems with subsystems**: `export_system_diagram` lists the nodes of subsystems and names connected ports as `subsystem::node.interface`; subsystems inside subsystems are drawn.
 - **Install AI Agent Skills**: the progress notification closes when the installation ends, and its title no longer shows an icon code.
 

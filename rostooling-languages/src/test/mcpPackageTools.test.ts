@@ -137,6 +137,52 @@ suite('MCP semantic .ros2 package tools', function () {
     assert.strictEqual(fs.readFileSync(file, 'utf-8'), broken);
   });
 
+  test('removes members whose names contain / and ., and writes array types with their defaults', async () => {
+    const file = path.join(dir, 'arrays.ros2');
+    await ok('ros2_add_artifact', { package_path: file, package_name: 'arrays', artifact_name: 'cal' });
+    await ok('ros2_add_interface', {
+      package_path: file,
+      artifact: 'cal',
+      kind: 'ss',
+      name: '{args.adapter}/set_parameters',
+      type: 'std_srvs/srv/SetBool',
+    });
+    await ok('ros2_add_parameter', { package_path: file, artifact: 'cal', name: '{args.adapter}/rate', type: 'Integer' });
+    await ok('ros2_add_parameter', {
+      package_path: file,
+      artifact: 'cal',
+      name: 'offset',
+      type: 'Array',
+      default_value: '[3.14159, -0.116, 0.0]',
+    });
+    await ok('ros2_add_parameter', {
+      package_path: file,
+      artifact: 'cal',
+      name: 'ids',
+      type: 'Array[Integer]',
+      value: '[1, 2]',
+    });
+    let text = fs.readFileSync(file, 'utf-8');
+    assert.ok(/Array \[ Double \]\s+default: \[ 3\.14159 , -0\.116 , 0\.0 \]/.test(text), text);
+    assert.ok(/Array \[ Integer \]\s+value: \[ 1 , 2 \]/.test(text), text);
+
+    const refused = await call('ros2_add_parameter', {
+      package_path: file,
+      artifact: 'cal',
+      name: 'bad',
+      type: 'Array[Integer]',
+      default_value: '[1.5]',
+    });
+    assert.strictEqual(refused.success, false, JSON.stringify(refused));
+    assert.strictEqual(fs.readFileSync(file, 'utf-8'), text);
+
+    await ok('ros2_remove_element', { package_path: file, element: 'cal.{args.adapter}/set_parameters' });
+    await ok('ros2_remove_element', { package_path: file, element: 'cal.{args.adapter}/rate' });
+    text = fs.readFileSync(file, 'utf-8');
+    assert.ok(!text.includes('{args.adapter}'), text);
+    assert.ok(text.includes('offset:') && text.includes('ids:'), text);
+  });
+
   test('builds, mutates, validates .ros, .ros2 and .rossystem packages end-to-end without hand-written DSL text', async () => {
     const rosPath = path.join(dir, 'warehouse_msgs.ros');
     assert.ok(!fs.existsSync(rosPath));
