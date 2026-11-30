@@ -47,6 +47,17 @@ function systemNodes(graph: GGraph): GModelElement[] {
   return walk(graph, (e) => e.type === 'node:ros-node' && !String(e.id).includes('::'));
 }
 
+/** Every node instance, subsystem members included, with its "outer::inner::" subsystem prefix. */
+function allNodes(element: GModelElement, prefix = ''): { node: GModelElement; prefix: string }[] {
+  return (element.children || []).flatMap((child) => {
+    if (child.type === 'node:ros-node') {
+      return [{ node: child, prefix }];
+    }
+    const inner = child.type === 'node:subsystem' ? `${prefix}${child.args?.subSystemName}::` : prefix;
+    return allNodes(child, inner);
+  });
+}
+
 function findNode(graph: GGraph, name: string): GModelElement | undefined {
   return systemNodes(graph).find((n) => n.args?.nodeName === name);
 }
@@ -60,7 +71,7 @@ function nodeSlots(node: GModelElement) {
   return readViewData(node, 'rosNode')?.slots || [];
 }
 
-function describeNode(node: GModelElement): Record<string, unknown> {
+function describeNode(node: GModelElement, prefix = ''): Record<string, unknown> {
   // parametersJson: {name: value} of the node type's declared parameters, overridden by the
   // instance's values.
   let parameters: Record<string, string> = {};
@@ -72,13 +83,13 @@ function describeNode(node: GModelElement): Record<string, unknown> {
   const slots = nodeSlots(node);
   const plugins = slots.flatMap((sl) => sl.plugins);
   return {
-    name: node.args?.nodeName,
+    name: `${prefix}${node.args?.nodeName}`,
     from: node.args?.from,
     namespace: node.args?.namespace || undefined,
     ...(plugins.length ? { plugins } : {}),
     ...(slots.length ? { slots } : {}),
     interfaces: portsOf(node).map((p) => ({
-      ref: `${node.args?.nodeName}.${p.args?.interfaceName}`,
+      ref: `${prefix}${node.args?.nodeName}.${p.args?.interfaceName}`,
       kind: PORT_KIND[p.type],
       type: p.args?.specName,
     })),
@@ -97,8 +108,8 @@ function findPort(graph: GGraph, ref: string): GModelElement | undefined {
 
 function connections(graph: GGraph): { id: string; from: string; to: string }[] {
   const portRef = new Map<string, string>();
-  for (const n of systemNodes(graph)) {
-    for (const p of portsOf(n)) portRef.set(p.id, `${n.args?.nodeName}.${p.args?.interfaceName}`);
+  for (const { node, prefix } of allNodes(graph)) {
+    for (const p of portsOf(node)) portRef.set(p.id, `${prefix}${node.args?.nodeName}.${p.args?.interfaceName}`);
   }
   return walk(graph, (e) => e.type === 'edge:ros-connection').map((e) => ({
     id: e.id,
@@ -495,7 +506,7 @@ export async function exportSystemDiagram(
     const m = summarizeMarkers(markers);
     return {
       success: true, file: s.file, svgPath: out, bytes: Buffer.byteLength(svg),
-      nodes: systemNodes(s.graph).map((n) => describeNode(n)),
+      nodes: allNodes(s.graph).map(({ node, prefix }) => describeNode(node, prefix)),
       connections: connections(s.graph).map(({ from, to }) => ({ from, to })),
       processes: processes(s.graph).map(({ name, threads, nodes }) => ({ name, threads, nodes })),
       ...m,

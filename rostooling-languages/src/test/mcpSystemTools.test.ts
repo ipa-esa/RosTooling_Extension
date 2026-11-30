@@ -236,6 +236,38 @@ suite('MCP semantic system tools (Block 5 gate)', function () {
     assert.strictEqual((svg.match(/<svg/g) || []).length, 1);
   });
 
+  test('the diagram export reports the nodes of subsystems, nested ones included', async () => {
+    fs.writeFileSync(path.join(dir, 'chat_inner.rossystem'), `chat_inner:
+  nodes:
+    talker:
+      from: "chat_nodes.talker"
+      interfaces:
+        - chatter: pub-> "talker::chatter"
+`);
+    fs.writeFileSync(path.join(dir, 'chat_middle.rossystem'), `chat_middle:
+  subSystems:
+    chat_inner
+`);
+    const top = path.join(dir, 'chat_top.rossystem');
+    fs.writeFileSync(top, `chat_top:
+  subSystems:
+    chat_middle
+  nodes:
+    listener:
+      from: "chat_nodes.listener"
+      interfaces:
+        - chatter: sub-> "listener::chatter"
+  connections:
+    - [ "chat_middle::chat_inner::talker::chatter" , "listener::chatter" ]
+`);
+    const out = (await ok('export_system_diagram', { system_path: top })) as Outcome & {
+      svgPath: string; nodes: { name: string }[]; connections: { from: string; to: string }[];
+    };
+    assert.deepStrictEqual(out.nodes.map((n) => n.name).sort(), ['chat_middle::chat_inner::talker', 'listener']);
+    assert.deepStrictEqual(out.connections, [{ from: 'chat_middle::chat_inner::talker.chatter', to: 'listener.chatter' }]);
+    assert.ok(fs.readFileSync(out.svgPath, 'utf-8').includes('talker'));
+  });
+
   test('auto-connect: receivers decide; dry run, apply a subset, second server for a client rejected', async () => {
     const sys = path.join(dir, 'chat_system.rossystem');
     for (const n of ['talker', 'listener', 'logger', 'limit_server_a', 'limit_server_b', 'limit_client']) {
