@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Updated the bundled Java language/GLSP server to RosTooling 3.6.0 (including plugin SPI support and Xtext `STRING` escaping in GLSP parameter serialization).
 
 ### Fixed
+- A model reload and its markers no longer take the reply to an earlier operation that is still in flight, which on a slow machine reported a resolved catalogue type as unresolved. A reload that gets no reply within 30 s now fails instead of returning the previous model.
 - **Models that would not parse**: the MCP tools and the visual editor no longer write an edit whose result would not parse; they report the syntax errors instead.
 - **Removing names with `/` or `.`**: `ros2_remove_element` removes interfaces and parameters whose names contain `/` or `.`.
 - **Array parameters**: `ros2_add_parameter` takes `Array[Double]` and the like, writes the default (a bare `Array` takes its element type from it) and fails when the default does not fit, instead of writing `Array [ String ]` without it.

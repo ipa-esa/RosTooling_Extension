@@ -102,8 +102,8 @@ interface SessionSubscription {
   onMarkersUpdate?: (markers: GlspMarker[]) => void;
   /** Proxy sessions (Sprotty/GLSP client in the webview) receive every server action raw. */
   onRawAction?: (action: GlspAction) => void;
-  pendingModelResolvers: ((graph: GGraph) => void)[];
-  pendingMarkerResolvers: ((markers: GlspMarker[]) => void)[];
+  pendingModelResolvers: PendingReply<GGraph>[];
+  pendingMarkerResolvers: PendingReply<GlspMarker[]>[];
 }
 
 const CLIENT_ACTION_KINDS = [
@@ -225,6 +225,27 @@ export interface RosIndexFile {
 }
 
 const UTILITY_CLIENT_ID = 'rostooling_utility_session';
+
+const MODEL_TIMEOUT_MS = 30000;
+const MARKERS_TIMEOUT_MS = 10000;
+
+/**
+ * A caller waiting for a model or markers. With a `requestId` only the reply to that request
+ * counts: the server also pushes both after each operation, and such a push can still arrive
+ * after the next request was sent. Without one, the next model of the session resolves it.
+ */
+interface PendingReply<T> {
+  requestId?: string;
+  resolve: (value: T) => void;
+}
+
+function resolvePending<T>(pending: PendingReply<T>[], responseId: unknown, value: T): void {
+  const due = pending.filter((p) => p.requestId === undefined || p.requestId === responseId);
+  for (const p of due) {
+    pending.splice(pending.indexOf(p), 1);
+    p.resolve(value);
+  }
+}
 
 export class GlspClientBridge {
   private static instance: GlspClientBridge | null = null;
@@ -543,19 +564,13 @@ export class GlspClientBridge {
       const newRoot = action.newRoot as GGraph | undefined;
       if (newRoot) {
         sub.latestGraph = newRoot;
-        while (sub.pendingModelResolvers.length > 0) {
-          const resolve = sub.pendingModelResolvers.shift();
-          resolve?.(newRoot);
-        }
+        resolvePending(sub.pendingModelResolvers, responseId, newRoot);
         sub.onModelUpdate?.(newRoot);
       }
     } else if (action.kind === 'setMarkers') {
       const markers = (action.markers as GlspMarker[]) || [];
       sub.latestMarkers = markers;
-      while (sub.pendingMarkerResolvers.length > 0) {
-        const resolve = sub.pendingMarkerResolvers.shift();
-        resolve?.(markers);
-      }
+      resolvePending(sub.pendingMarkerResolvers, responseId, markers);
       sub.onMarkersUpdate?.(markers);
     }
   }
@@ -792,25 +807,25 @@ export class GlspClientBridge {
   ): Promise<GGraph> {
     const clientId = session.clientId;
 
+    const reqId = `req_model_${++this.reqCounter}`;
     const modelPromise = new Promise<GGraph>((resolve, reject) => {
       const timer = setTimeout(() => {
-        const idx = session.pendingModelResolvers.indexOf(wrappedResolve);
+        const idx = session.pendingModelResolvers.indexOf(pending);
         if (idx >= 0) session.pendingModelResolvers.splice(idx, 1);
-        if (session.latestGraph) {
-          resolve(session.latestGraph);
-        } else {
-          reject(new Error(`Timed out waiting for GLSP setModel/updateModel on session ${clientId}`));
-        }
-      }, 8000);
+        // An older graph would pass for the reloaded model, so there is no fallback.
+        reject(new Error(`Timed out waiting for GLSP setModel/updateModel on session ${clientId}`));
+      }, MODEL_TIMEOUT_MS);
 
-      const wrappedResolve = (g: GGraph) => {
-        clearTimeout(timer);
-        resolve(g);
+      const pending: PendingReply<GGraph> = {
+        requestId: reqId,
+        resolve: (g) => {
+          clearTimeout(timer);
+          resolve(g);
+        },
       };
-      session.pendingModelResolvers.push(wrappedResolve);
+      session.pendingModelResolvers.push(pending);
     });
 
-    const reqId = `req_model_${++this.reqCounter}`;
     await conn.sendNotification('process', {
       clientId,
       action: {
@@ -835,21 +850,24 @@ export class GlspClientBridge {
       return [];
     }
 
+    const reqId = `req_markers_${++this.reqCounter}`;
     const markerPromise = new Promise<GlspMarker[]>((resolve) => {
       const timer = setTimeout(() => {
-        const idx = sub.pendingMarkerResolvers.indexOf(wrappedResolve);
+        const idx = sub.pendingMarkerResolvers.indexOf(pending);
         if (idx >= 0) sub.pendingMarkerResolvers.splice(idx, 1);
         resolve(sub.latestMarkers);
-      }, 1500);
+      }, MARKERS_TIMEOUT_MS);
 
-      const wrappedResolve = (m: GlspMarker[]) => {
-        clearTimeout(timer);
-        resolve(m);
+      const pending: PendingReply<GlspMarker[]> = {
+        requestId: reqId,
+        resolve: (m) => {
+          clearTimeout(timer);
+          resolve(m);
+        },
       };
-      sub.pendingMarkerResolvers.push(wrappedResolve);
+      sub.pendingMarkerResolvers.push(pending);
     });
 
-    const reqId = `req_markers_${++this.reqCounter}`;
     await conn.sendNotification('process', {
       clientId,
       action: {
@@ -875,15 +893,17 @@ export class GlspClientBridge {
     if (waitForModelUpdate && sub) {
       modelPromise = new Promise<GGraph>((resolve) => {
         const timer = setTimeout(() => {
-          const idx = sub.pendingModelResolvers.indexOf(wrappedResolve);
+          const idx = sub.pendingModelResolvers.indexOf(pending);
           if (idx >= 0) sub.pendingModelResolvers.splice(idx, 1);
           resolve(sub.latestGraph || { id: 'root', type: 'graph', children: [] });
         }, 5000);
-        const wrappedResolve = (g: GGraph) => {
-          clearTimeout(timer);
-          resolve(g);
+        const pending: PendingReply<GGraph> = {
+          resolve: (g) => {
+            clearTimeout(timer);
+            resolve(g);
+          },
         };
-        sub.pendingModelResolvers.push(wrappedResolve);
+        sub.pendingModelResolvers.push(pending);
       });
     }
 
