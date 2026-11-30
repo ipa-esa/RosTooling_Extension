@@ -805,38 +805,40 @@ export class AgentSkillInstaller {
       return;
     }
 
-    await vscode.window.withProgress(
+    // A notification title shows icon codes as text
+    const platformName = chosenPlatform.label.replace(/\$\([^)]*\)\s*/g, '');
+    const res = await vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
-        title: `Installing RosTooling skills for ${chosenPlatform.label}...`,
+        title: `Installing RosTooling skills for ${platformName}...`,
       },
-      async () => {
-        const res = await this.installSkills(context, {
+      () =>
+        this.installSkills(context, {
           platform: chosenPlatform.platform,
           scope: chosenScope.scope,
-        });
-
-        if (res.success) {
-          const extras: string[] = [];
-          if (res.mcpConfigured) {
-            extras.push('MCP server');
-          }
-          if (res.hooksConfigured) {
-            extras.push('validation hooks');
-          }
-          const extraMsg = extras.length > 0 ? ` and configured ${extras.join(' & ')}` : '';
-          const action = await vscode.window.showInformationMessage(
-            `Installed ${res.installedCount} RosTooling agent skill(s)${extraMsg} in ${chosenScope.scope === 'global' ? 'User Global' : 'Workspace'} (${res.targetDir})!`,
-            'Open Folder'
-          );
-          if (action === 'Open Folder') {
-            await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(res.targetDir));
-          }
-        } else {
-          void vscode.window.showErrorMessage(`Failed to install agent skills: ${res.error || 'Unknown error'}`);
-        }
-      }
+        })
     );
+
+    // Outside withProgress: the progress notification stays open until its task ends
+    if (res.success) {
+      const extras: string[] = [];
+      if (res.mcpConfigured) {
+        extras.push('MCP server');
+      }
+      if (res.hooksConfigured) {
+        extras.push('validation hooks');
+      }
+      const extraMsg = extras.length > 0 ? ` and configured ${extras.join(' & ')}` : '';
+      const action = await vscode.window.showInformationMessage(
+        `Installed ${res.installedCount} RosTooling agent skill(s)${extraMsg} in ${chosenScope.scope === 'global' ? 'User Global' : 'Workspace'} (${res.targetDir})!`,
+        'Open Folder'
+      );
+      if (action === 'Open Folder') {
+        await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(res.targetDir));
+      }
+    } else {
+      void vscode.window.showErrorMessage(`Failed to install agent skills: ${res.error || 'Unknown error'}`);
+    }
   }
 
   /**

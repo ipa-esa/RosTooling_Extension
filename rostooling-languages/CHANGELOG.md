@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Models that would not parse**: the MCP tools and the visual editor no longer write an edit whose result would not parse; they report the syntax errors instead.
+- **Install AI Agent Skills**: the progress notification closes when the installation ends, and its title no longer shows an icon code.
 
 ## [2.5.1] - 2026-11-18
 
