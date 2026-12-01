@@ -86,10 +86,23 @@ function sanitizeExportedSvg(svg: string): string {
   }
 }
 
+/**
+ * A model the client rejects (two elements with one id, a type it cannot create) leaves the canvas
+ * blank, so errors are also shown to the user instead of only in the webview devtools.
+ */
+@injectable()
+class RosDiagramLogger extends ConsoleLogger {
+  override error(thisArg: unknown, message: string, ...params: unknown[]): void {
+    super.error(thisArg, message, ...params);
+    const cause = params.find((p): p is Error => p instanceof Error);
+    hostBridge.reportDiagramError([message, cause?.message].filter(Boolean).join(' '));
+  }
+}
+
 const rosDiagramModule = new FeatureModule((bind, unbind, isBound, rebind) => {
   const context = { bind, unbind, isBound, rebind };
-  // Surface client-side problems in the webview devtools instead of swallowing them.
-  bindOrRebind(context, TYPES.ILogger).to(ConsoleLogger).inSingletonScope();
+  // Surface client-side problems instead of swallowing them: devtools, and a message for errors.
+  bindOrRebind(context, TYPES.ILogger).to(RosDiagramLogger).inSingletonScope();
   bindOrRebind(context, TYPES.LogLevel).toConstantValue(LogLevel.warn);
   configureDefaultModelElements(context);
   configureModelElement(context, 'node:ros-node', GNode, RosNodeView, { disable: [resizeFeature] });

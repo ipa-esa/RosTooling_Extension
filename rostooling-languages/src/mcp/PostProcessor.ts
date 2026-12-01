@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
+import { addMissingDependencies } from './packageXml.js';
 
 export interface PostProcessResult {
   writtenFiles: string[];
@@ -303,6 +304,21 @@ export async function ensureLaunchDepsInPackageXml(srcGenDir: string, pkgName: s
 }
 
 /**
+ * 'auto' follows the server's own ROS_DISTRO. A server without one (started by an IDE or an agent)
+ * takes the newest LTS, which may rewrite a package generated for another distribution.
+ */
+export function distroWarnings(requested: string | undefined, resolved: string | undefined): string[] {
+  if ((requested || 'auto') !== 'auto' || !resolved || resolved === process.env.ROS_DISTRO) {
+    return [];
+  }
+  return [
+    `ros_distro 'auto' resolved to '${resolved}' because this server's ROS_DISTRO is ` +
+      `${process.env.ROS_DISTRO ? `'${process.env.ROS_DISTRO}'` : 'not set'}. If the package targets another ` +
+      'distribution, regenerate with ros_distro set to it.',
+  ];
+}
+
+/**
  * Processes and writes generated files to srcGenDir while enforcing overwrite protections
  * and cleaning build configurations.
  */
@@ -415,7 +431,13 @@ export async function processAndWriteFiles(
         try {
           const existingText = await fsp.readFile(filePath, 'utf-8');
           if (existingText.includes('<depend>') || existingText.includes('<buildtool_depend>')) {
-            result.skippedFiles.push(cleanPath);
+            const merged = addMissingDependencies(existingText, content);
+            if (merged === existingText) {
+              result.skippedFiles.push(cleanPath);
+            } else {
+              await fsp.writeFile(filePath, merged, 'utf-8');
+              result.writtenFiles.push(cleanPath);
+            }
             continue;
           }
         } catch {

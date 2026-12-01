@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`ros_add_interface`** (MCP): lists a node interface in a `.rossystem` `interfaces:` section without a connection, optionally under another name.
+- **`ros_batch`** (MCP): runs several model editing tools in one call, with one short result per operation. Not atomic.
 - **Interactive Plugin Discovery, Explorer View & Security Controls**:
   - Added the `RosTooling: Manage Plugins...` (`rostooling.managePlugins`) Command Palette picker displaying discovered plugins passively from `META-INF/rostooling-plugin.properties` (`rostooling.listDiscoveredPlugins`), supporting enabling/disabling compatible plugins, adding plugin JARs or folders, opening plugin settings, and writing to Workspace or User settings.
   - Added the **RosTooling Plugins** Explorer view (`rostooling.pluginsView`) in ROS workspaces with status icons, refresh/manage actions, inline **Approve JAR** / **Enable** / **Disable** / **Load Error**, and sandboxed Markdown documentation preview (`rostooling.getPluginDocumentation` / `rostooling.openPluginDocs`).
@@ -29,6 +31,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Updated the bundled Java language/GLSP server to RosTooling 3.6.0 (including plugin SPI support and Xtext `STRING` escaping in GLSP parameter serialization).
 
 ### Fixed
+- **`ros2_remove_element` on a plugin** removed the whole library with all its plugins. It now removes that plugin only (needs the matching core).
+- **A publisher and a subscriber with one name**: `ros2_add_interface` accepts both. `ros2_remove_element`, `ros2_set_qos` and `ros2_set_property` take `kind` to choose, and `ros_connect_interfaces` picks the kinds that fit.
+- **Existing `package.xml`**: regeneration adds the dependencies it lacks (a node or subsystem added later). No other line changes.
+- **`ros_distro: auto`**: the generator tools warn when it resolves to a distribution other than the server's `ROS_DISTRO`.
+- **Empty MCP errors**: a failing tool always says what failed.
+- **Blank diagram**: an error that stops the diagram from being drawn is shown as a notification.
 - A model reload and its markers no longer take the reply to an earlier operation that is still in flight, which on a slow machine reported a resolved catalogue type as unresolved. A reload that gets no reply within 30 s now fails instead of returning the previous model.
 - **Models that would not parse**: the MCP tools and the visual editor no longer write an edit whose result would not parse; they report the syntax errors instead.
 - **Removing names with `/` or `.`**: `ros2_remove_element` removes interfaces and parameters whose names contain `/` or `.`.

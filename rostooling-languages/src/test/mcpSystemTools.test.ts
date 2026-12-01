@@ -268,6 +268,18 @@ suite('MCP semantic system tools (Block 5 gate)', function () {
     assert.ok(fs.readFileSync(out.svgPath, 'utf-8').includes('talker'));
   });
 
+  test('ros_add_interface lists a declared interface under an exposed name', async () => {
+    const sys = path.join(dir, 'chat_expose.rossystem');
+    await ok('ros_add_node', { system_path: sys, node_name: 'listener', from: 'chat_nodes.listener', system_name: 'chat_expose' });
+    const added = await ok('ros_add_interface', { system_path: sys, node: 'listener', interface: 'chatter', exposed_name: 'heard' });
+    assert.deepStrictEqual((added.interface as { ref: string; kind: string }).ref, 'listener.heard');
+    const text = fs.readFileSync(sys, 'utf-8');
+    assert.match(text, /"?heard"?: sub-> "listener::chatter"/);
+    const again = await call('ros_add_interface', { system_path: sys, node: 'listener', interface: 'chatter', exposed_name: 'heard' });
+    assert.ok(!again.success && /already listed/.test(String(again.error)), JSON.stringify(again));
+    assert.strictEqual(fs.readFileSync(sys, 'utf-8'), text);
+  });
+
   test('auto-connect: receivers decide; dry run, apply a subset, second server for a client rejected', async () => {
     const sys = path.join(dir, 'chat_system.rossystem');
     for (const n of ['talker', 'listener', 'logger', 'limit_server_a', 'limit_server_b', 'limit_client']) {

@@ -9,6 +9,7 @@ import { z } from 'zod';
 
 import { HeadlessLspClient, Diagnostic } from './HeadlessLspClient.js';
 import {
+  distroWarnings,
   processAndWriteFiles,
   scanExistingFiles,
   cleanOppositeLanguageFiles,
@@ -16,6 +17,7 @@ import {
 } from './PostProcessor.js';
 import { GlspClientBridge } from '../glsp/GlspClientBridge.js';
 import { registerSystemTools } from './systemTools.js';
+import { instrumentTools } from './toolRegistry.js';
 import { registerPackageTools } from './packageTools.js';
 import {
   registerPluginTools,
@@ -141,6 +143,8 @@ export function createConfiguredMcpServer(): CreatedMcpServer {
     resolveWorkspaceDir,
     openCompanionFiles,
   };
+
+  instrumentTools(server);
 
   // Tool 1: generate_ros2_wrappers
   server.tool(
@@ -298,7 +302,7 @@ export function createConfiguredMcpServer(): CreatedMcpServer {
                 skippedFiles: postRes.skippedFiles,
                 cleanedFiles: postRes.cleanedFiles,
                 prunedFiles: prunedDeleted,
-                warnings: genResult.warnings || [],
+                warnings: [...distroWarnings(ros_distro, genResult.distro), ...(genResult.warnings || [])],
                 notices: genResult.notices || [],
                 errors: postRes.errors,
               },

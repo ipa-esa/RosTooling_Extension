@@ -514,6 +514,9 @@ export class RosCustomEditorProvider implements vscode.CustomTextEditorProvider 
       }
     };
 
+    // Each distinct client error is shown once per editor, not on every model update.
+    const reportedDiagramErrors = new Set<string>();
+
     const messageListener = webviewPanel.webview.onDidReceiveMessage(async (msg) => {
       switch (msg.type) {
         // ---------------- Sprotty / GLSP client proxy (.rossystem) ----------------
@@ -616,6 +619,17 @@ export class RosCustomEditorProvider implements vscode.CustomTextEditorProvider 
 
         case 'requestModelRefresh': {
           await reloadFromDocument();
+          break;
+        }
+
+        case 'diagramError': {
+          const reason = String(msg.message || '');
+          if (reason && !reportedDiagramErrors.has(reason)) {
+            reportedDiagramErrors.add(reason);
+            void vscode.window.showErrorMessage(
+              `RosTooling: the diagram of ${path.basename(document.uri.fsPath)} could not be drawn: ${reason}`
+            );
+          }
           break;
         }
 

@@ -121,6 +121,19 @@ function parseParameters(artEl: GModelElement): ParsedParameter[] {
   return parseJsonArray<ParsedParameter>(artEl.args?.parametersJson);
 }
 
+const INTERFACE_KINDS = ['pub', 'sub', 'ss', 'sc', 'as', 'ac'] as const;
+
+type InterfaceKind = (typeof INTERFACE_KINDS)[number];
+
+/** A name may be shared by interfaces of different kinds (a publisher and a subscriber of one topic). */
+function matchingInterfaces(artEl: GModelElement, name: string, kind?: InterfaceKind): ParsedInterface[] {
+  return parseInterfaces(artEl).filter((i) => i.name === name && (!kind || i.kindCode === kind));
+}
+
+function ambiguousInterface(ref: string, found: ParsedInterface[]): string {
+  return `'${ref}' names several interfaces; pass kind (${found.map((i) => i.kindCode).join(' or ')}).`;
+}
+
 function describeArtifact(artEl: GModelElement): Record<string, unknown> {
   const pluginSlots = (readViewData(artEl, 'node')?.pluginSlots || []).map((sl) => ({
     name: sl.name,
@@ -502,8 +515,8 @@ export async function addInterface(
       });
     }
     const artName = artifactKey(art);
-    if (parseInterfaces(art).some((i) => i.name === p.name)) {
-      return failOutcome(s, `Interface '${p.name}' already exists on '${artName}'.`, {
+    if (matchingInterfaces(art, p.name, p.kind).length > 0) {
+      return failOutcome(s, `Interface '${p.name}' (${p.kind}) already exists on '${artName}'.`, {
         artifact: describeArtifact(art),
       });
     }
@@ -515,7 +528,18 @@ export async function addInterface(
       value: p.type,
       valueType: p.kind,
     });
-    const ifaceRef = `${artName}.${p.name}`;
+    let ifaceRef = `${artName}.${p.name}`;
+    const sharesName = matchingInterfaces(art, p.name).length > 0;
+    if (sharesName && (p.namespace !== undefined || p.active_in?.length || p.qos)) {
+      // "<artifact>.<name>" would reach the older interface: save first, then address the new one by id.
+      const saved = await commitModel(bridge, s);
+      const savedArt = findArtifactElement(saved.graph, artName);
+      const added = savedArt && matchingInterfaces(savedArt, p.name, p.kind)[0];
+      if (!added) {
+        return failOutcome(s, `Interface '${ifaceRef}' was not created.`, summarizeMarkers(saved.markers));
+      }
+      ifaceRef = added.id;
+    }
     if (p.namespace !== undefined) {
       await runOperation(bridge, s, {
         kind: 'editRosProperty',
@@ -537,15 +561,15 @@ export async function addInterface(
     }
     const { changed, graph, markers } = await commitModel(bridge, s);
     const afterArt = findArtifactElement(graph, artName);
-    const createdIface = afterArt ? parseInterfaces(afterArt).find((i) => i.name === p.name) : undefined;
+    const createdIface = afterArt ? matchingInterfaces(afterArt, p.name, p.kind)[0] : undefined;
     const m = summarizeMarkers(markers);
     if (!afterArt || !createdIface) {
-      return failOutcome(s, `Interface '${ifaceRef}' was not created.`, m);
+      return failOutcome(s, `Interface '${artName}.${p.name}' was not created.`, m);
     }
     return {
       success: m.errors.length === 0,
       file: s.file,
-      changed,
+      changed: changed || sharesName,
       interface: createdIface,
       artifact: describeArtifact(afterArt),
       ...m,
@@ -629,7 +653,7 @@ export async function addParameter(
 
 export async function setQos(
   bridge: Bridge,
-  p: { package_path: string; artifact: string; interface_name: string } & QosInput
+  p: { package_path: string; artifact: string; interface_name: string; kind?: InterfaceKind } & QosInput
 ): Promise<ToolOutcome> {
   return withPackage(bridge, p.package_path, true, async (s) => {
     const art = findArtifactElement(s.graph, p.artifact);
@@ -639,7 +663,11 @@ export async function setQos(
       });
     }
     const artName = artifactKey(art);
-    const iface = parseInterfaces(art).find((i) => i.name === p.interface_name);
+    const found = matchingInterfaces(art, p.interface_name, p.kind);
+    if (found.length > 1) {
+      return failOutcome(s, ambiguousInterface(`${artName}.${p.interface_name}`, found));
+    }
+    const iface = found[0];
     if (!iface) {
       return failOutcome(s, `Unknown interface '${p.interface_name}' on '${artName}'.`, {
         interfaces: parseInterfaces(art).map((i) => i.name),
@@ -649,7 +677,7 @@ export async function setQos(
     const { changed, graph, markers } = await commitModel(bridge, s);
     const afterArt = findArtifactElement(graph, artName);
     const updatedIface = afterArt
-      ? parseInterfaces(afterArt).find((i) => i.name === p.interface_name)
+      ? matchingInterfaces(afterArt, p.interface_name, iface.kindCode as InterfaceKind)[0]
       : undefined;
     const m = summarizeMarkers(markers);
     return {
@@ -671,12 +699,20 @@ export async function setPackageProperty(
     value: string;
     key?: string;
     value_type?: string;
+    kind?: InterfaceKind;
   }
 ): Promise<ToolOutcome> {
   return withPackage(bridge, p.package_path, true, async (s) => {
+    const found = interfacesAt(s.graph, p.target, p.kind);
+    if (found.length > 1 && new Set(found.map((i) => i.kindCode)).size > 1) {
+      return failOutcome(s, ambiguousInterface(p.target, found));
+    }
+    if (p.kind && found.length === 0) {
+      return failOutcome(s, `No '${p.kind}' interface at '${p.target}'.`);
+    }
     await runOperation(bridge, s, {
       kind: 'editRosProperty',
-      elementId: p.target,
+      elementId: p.kind ? found[0].id : p.target,
       property: p.property,
       ...(p.key !== undefined ? { key: p.key } : {}),
       value: p.value,
@@ -694,25 +730,47 @@ export async function setPackageProperty(
   });
 }
 
-function resolveRemovableId(graph: GGraph, target: string): string | undefined {
-  // "<owner>.<member>": names may contain '.' and '/' themselves, so every split is tried.
+/** Every split of "<owner>.<member>": names may contain '.' and '/' themselves. */
+function memberSplits(target: string): [string, string][] {
   const splits: [string, string][] = [];
   for (let i = target.length - 2; i > 0; i--) {
     if (target[i] === '.' || target[i] === '/') {
       splits.push([target.slice(0, i), unquoteName(target.slice(i + 1))]);
     }
   }
+  return splits;
+}
+
+/** The artifacts and plugins a name stands for; a library's artifact name stands for all its plugins. */
+function ownersNamed(graph: GGraph, name: string): GModelElement[] {
+  const all = artifactElements(graph);
+  const exact = all.filter((n) => n.args?.nodeName === name || (!isPluginElement(n) && n.args?.artifactName === name));
+  return exact.length ? exact : all.filter((n) => n.args?.artifactName === name);
+}
+
+function interfacesAt(graph: GGraph, target: string, kind?: InterfaceKind): ParsedInterface[] {
+  for (const [head, tail] of memberSplits(target)) {
+    const found = ownersNamed(graph, head).flatMap((owner) => matchingInterfaces(owner, tail, kind));
+    if (found.length) return found;
+  }
+  return [];
+}
+
+function resolveRemovableId(graph: GGraph, target: string, kind?: InterfaceKind): string | undefined {
+  const iface = interfacesAt(graph, target, kind)[0];
+  if (iface) return iface.id;
+  if (kind) return undefined;
+  const splits = memberSplits(target);
   for (const [head, tail] of splits) {
-    const owner = findArtifactElement(graph, head);
-    if (owner) {
-      const iface = parseInterfaces(owner).find((i) => i.name === tail);
-      if (iface) return iface.id;
+    for (const owner of ownersNamed(graph, head)) {
       const param = parseParameters(owner).find((pr) => pr.name === tail);
       if (param) return param.id;
     }
   }
   const art = findArtifactElement(graph, target);
   if (art) {
+    // A plugin's name removes that plugin only; its artifact name removes the whole library.
+    if (isPluginElement(art) && art.args?.nodeName === target) return art.id;
     return String(art.args?.artifactId || art.id);
   }
   const pkg = packageElements(graph)[0];
@@ -812,10 +870,14 @@ export async function addSpec(
 
 export async function removePackageElement(
   bridge: Bridge,
-  p: { package_path: string; element: string }
+  p: { package_path: string; element: string; kind?: InterfaceKind }
 ): Promise<ToolOutcome> {
   return withPackage(bridge, p.package_path, true, async (s) => {
-    const elementId = resolveRemovableId(s.graph, p.element);
+    const found = interfacesAt(s.graph, p.element, p.kind);
+    if (new Set(found.map((i) => i.kindCode)).size > 1) {
+      return failOutcome(s, ambiguousInterface(p.element, found));
+    }
+    const elementId = resolveRemovableId(s.graph, p.element, p.kind);
     if (!elementId) {
       return failOutcome(s, `Nothing named '${p.element}' in ${path.basename(s.file)}.`, {
         available: artifactElements(s.graph).flatMap((a) => {
@@ -978,6 +1040,7 @@ export function registerPackageTools(
       package_path: packagePath,
       artifact: z.string().describe('Artifact or node name in the .ros2 model.'),
       interface_name: z.string().describe('Interface name on that node.'),
+      kind: z.enum(INTERFACE_KINDS).optional().describe('Interface kind, needed when the name is shared by interfaces of different kinds.'),
       profile: z.string().optional(),
       history: z.string().optional(),
       depth: z.string().optional(),
@@ -1001,16 +1064,18 @@ export function registerPackageTools(
       value: z.string().describe('New value.'),
       key: z.string().optional().describe('Optional sub-key (for keyed properties like "qos").'),
       value_type: z.string().optional().describe('Optional type hint (e.g. parameter type on "type"/"value").'),
+      kind: z.enum(INTERFACE_KINDS).optional().describe('Interface kind, needed when the target name is shared by interfaces of different kinds.'),
     },
     async (p) => asMcpResult(await setPackageProperty(getBridge(), p))
   );
 
   server.tool(
     'ros2_remove_element',
-    'Removes an artifact, interface ("<artifact>.<interface>"), parameter ("<artifact>.<parameter>"), spec, or spec field cleanly via the Java GLSP/Xtext server, removing emptied section headers automatically.',
+    'Removes an artifact, plugin, interface ("<artifact>.<interface>"), parameter ("<artifact>.<parameter>"), spec, or spec field cleanly via the Java GLSP/Xtext server, removing emptied section headers automatically. Removing a plugin keeps the other plugins of its library.',
     {
       package_path: packagePath,
-      element: z.string().describe('Artifact/node name, "<artifact>.<interface>", "<artifact>.<parameter>", or "<spec>[.<field>]".'),
+      element: z.string().describe('Artifact/node or plugin name, "<artifact>.<interface>", "<artifact>.<parameter>", or "<spec>[.<field>]".'),
+      kind: z.enum(INTERFACE_KINDS).optional().describe('Interface kind, needed when the element name is shared by interfaces of different kinds.'),
     },
     async (p) => asMcpResult(await removePackageElement(getBridge(), p))
   );

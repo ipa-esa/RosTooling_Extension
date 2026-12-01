@@ -7,6 +7,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { HeadlessLspClient } from '../mcp/HeadlessLspClient.js';
+import { addMissingDependencies } from '../mcp/packageXml.js';
 import {
   deletePrunedFiles,
   isPluginOwnedPrunePath,
@@ -97,6 +98,8 @@ suite('MCP semantic .ros2 package tools', function () {
       'ros2_set_qos',
       'ros2_set_property',
       'ros2_remove_element',
+      'ros_add_interface',
+      'ros_batch',
       'ros_list_plugins',
       'ros_get_extension_block',
       'ros_set_extension_block',
@@ -181,6 +184,73 @@ suite('MCP semantic .ros2 package tools', function () {
     text = fs.readFileSync(file, 'utf-8');
     assert.ok(!text.includes('{args.adapter}'), text);
     assert.ok(text.includes('offset:') && text.includes('ids:'), text);
+  });
+
+  test('removes one plugin only, keeps same-named pub and sub apart, and runs a batch', async () => {
+    const lib = path.join(dir, 'shared_names.ros2');
+    await ok('ros2_add_plugin_base', {
+      package_path: lib, name: 'Leaf', class: 'shared_names::Leaf', header: 'shared_names/leaf.hpp',
+    });
+    await ok('ros2_add_plugin', { package_path: lib, artifact_name: 'leaf_lib', plugin_name: 'First', implements: 'shared_names.Leaf' });
+    await ok('ros2_add_plugin', { package_path: lib, artifact_name: 'leaf_lib', plugin_name: 'Second', implements: 'shared_names.Leaf' });
+    await ok('ros2_remove_element', { package_path: lib, element: 'First' });
+    let text = fs.readFileSync(lib, 'utf8');
+    assert.ok(!text.includes('First:') && text.includes('leaf_lib:') && text.includes('Second:'), text);
+    await ok('ros2_remove_element', { package_path: lib, element: 'Second' });
+    assert.ok(!fs.readFileSync(lib, 'utf8').includes('leaf_lib'), fs.readFileSync(lib, 'utf8'));
+
+    const file = path.join(dir, 'echo.ros2');
+    const batch = await call('ros_batch', {
+      operations: [
+        { tool: 'ros2_add_artifact', arguments: { package_path: file, artifact_name: 'echo' } },
+        { tool: 'ros2_add_interface', arguments: { package_path: file, artifact: 'echo', kind: 'pub', name: 'chatter', type: 'std_msgs/msg/String' } },
+        { tool: 'ros2_add_interface', arguments: { package_path: file, artifact: 'echo', kind: 'sub', name: 'chatter', type: 'std_msgs/msg/String', qos: { reliability: 'best_effort' } } },
+        { tool: 'ros2_add_interface', arguments: { package_path: file, artifact: 'echo', kind: 'sub', name: 'chatter', type: 'std_msgs/msg/String' } },
+        { tool: 'ros2_add_parameter', arguments: { package_path: file, artifact: 'echo', name: 'never', type: 'Integer' } },
+      ],
+    });
+    const results = batch.results as { success: boolean; error?: string }[];
+    assert.deepStrictEqual(results.map((r) => r.success), [true, true, true, false], JSON.stringify(batch));
+    assert.match(String(results[3].error), /already exists/);
+    assert.strictEqual(batch.notRun, 1);
+    text = fs.readFileSync(file, 'utf8');
+    // The QoS of the second "chatter" reached the subscriber, not the publisher.
+    assert.ok(text.indexOf('best_effort') > text.indexOf('subscribers:'), text);
+
+    const ambiguous = await call('ros2_remove_element', { package_path: file, element: 'echo.chatter' });
+    assert.ok(!ambiguous.success && /pass kind \(pub or sub\)/.test(String(ambiguous.error)), JSON.stringify(ambiguous));
+    await ok('ros2_remove_element', { package_path: file, element: 'echo.chatter', kind: 'sub' });
+    text = fs.readFileSync(file, 'utf8');
+    assert.ok(text.includes('publishers:') && !text.includes('subscribers:'), text);
+  });
+
+  test('adds new dependencies to an existing package.xml without touching its other lines', () => {
+    const existing = `<package format="3">
+  <name>cell</name>
+  <description>edited by hand</description>
+  <depend>nav2_msgs</depend>
+  <!-- <exec_depend>old_pkg</exec_depend> -->
+  <exec_depend>launch</exec_depend>
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
+`;
+    const generated = `<package format="3">
+  <name>cell</name>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>nav2_msgs</exec_depend>
+  <exec_depend>old_pkg</exec_depend>
+  <exec_depend>cell</exec_depend>
+</package>
+`;
+    const merged = addMissingDependencies(existing, generated);
+    assert.strictEqual(
+      merged,
+      existing.replace('  <export>', '  <buildtool_depend>ament_cmake</buildtool_depend>\n  <exec_depend>old_pkg</exec_depend>\n  <export>')
+    );
+    assert.strictEqual(addMissingDependencies(merged, generated), merged);
   });
 
   test('builds, mutates, validates .ros, .ros2 and .rossystem packages end-to-end without hand-written DSL text', async () => {

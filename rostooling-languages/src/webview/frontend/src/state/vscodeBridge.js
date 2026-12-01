@@ -88,6 +88,9 @@ export const hostBridge = {
   glspOperation(operation) {
     getVsCodeApi().postMessage({ type: 'glspOperation', operation });
   },
+  reportDiagramError(message) {
+    getVsCodeApi().postMessage({ type: 'diagramError', message });
+  },
   exportSvg(svg) {
     getVsCodeApi().postMessage({ type: 'exportSvg', svg });
   },

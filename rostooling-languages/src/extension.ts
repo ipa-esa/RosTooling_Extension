@@ -11,6 +11,7 @@ import { RosCustomEditorProvider } from './editor/RosCustomEditorProvider';
 import { RosCatalogueManager } from './model/RosCatalogueManager';
 import { AgentSkillInstaller } from './agent/AgentSkillInstaller';
 import { GlspClientBridge } from './glsp/GlspClientBridge';
+import { addMissingDependencies } from './mcp/packageXml';
 import { deletePrunedFiles } from './mcp/PostProcessor';
 import {
     PluginDocContentProvider,
@@ -837,7 +838,12 @@ export async function activate(context: ExtensionContext) {
                             const existingBytes = await workspace.fs.readFile(filePath);
                             const existingText = new TextDecoder().decode(existingBytes);
                             if (existingText.includes('<depend>') || existingText.includes('<buildtool_depend>')) {
-                                console.log(`Preserving existing node wrapper package.xml at ${cleanPath}`);
+                                const merged = addMissingDependencies(existingText, content);
+                                if (merged !== existingText) {
+                                    await workspace.fs.writeFile(filePath, new TextEncoder().encode(merged));
+                                    writtenCount++;
+                                }
+                                console.log(`Preserving existing package.xml at ${cleanPath}`);
                                 continue;
                             }
                         } catch {

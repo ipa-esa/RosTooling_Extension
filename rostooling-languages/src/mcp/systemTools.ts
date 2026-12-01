@@ -97,14 +97,23 @@ function describeNode(node: GModelElement, prefix = ''): Record<string, unknown>
   };
 }
 
-/** Resolves "node.interface" to the GGraph port of a top-level node. */
-function findPort(graph: GGraph, ref: string): GModelElement | undefined {
+/** The ports "node.interface" names on a top-level node: several when kinds share the name. */
+function findPorts(graph: GGraph, ref: string): GModelElement[] {
   const dot = ref.indexOf('.');
-  if (dot <= 0) return undefined;
+  if (dot <= 0) return [];
   const node = findNode(graph, ref.slice(0, dot));
   const iface = ref.slice(dot + 1);
-  return node ? portsOf(node).find((p) => p.args?.interfaceName === iface) : undefined;
+  return node ? portsOf(node).filter((p) => p.args?.interfaceName === iface) : [];
 }
+
+const PARTNER_KIND: Record<string, string> = {
+  'port:pub': 'port:sub',
+  'port:sub': 'port:pub',
+  'port:ss': 'port:sc',
+  'port:sc': 'port:ss',
+  'port:as': 'port:ac',
+  'port:ac': 'port:as',
+};
 
 function connections(graph: GGraph): { id: string; from: string; to: string }[] {
   const portRef = new Map<string, string>();
@@ -294,8 +303,13 @@ export async function connectInterfaces(
   p: { system_path: string; from: string; to: string }
 ): Promise<ToolOutcome> {
   return withSystem(bridge, p.system_path, true, async (s) => {
-    const src = findPort(s.graph, p.from);
-    const tgt = findPort(s.graph, p.to);
+    const sources = findPorts(s.graph, p.from);
+    const targets = findPorts(s.graph, p.to);
+    // Of ports sharing a name, take a pair of kinds that can be connected ("from" as the emitter first).
+    const pairs = sources
+      .flatMap((a) => targets.filter((b) => PARTNER_KIND[a.type] === b.type).map((b) => [a, b]))
+      .sort(([a], [b]) => Number(!/:(pub|ss|as)$/.test(a.type)) - Number(!/:(pub|ss|as)$/.test(b.type)));
+    const [src, tgt] = pairs[0] || [sources[0], targets[0]];
     if (!src || !tgt) {
       const available = systemNodes(s.graph).flatMap((n) => (describeNode(n).interfaces as { ref: string }[]).map((i) => i.ref));
       return fail(s, `Unknown interface ${!src ? `'${p.from}'` : `'${p.to}'`}; use "<node>.<interface>".`, { available });
@@ -313,6 +327,56 @@ export async function connectInterfaces(
       return fail(s, `The server rejected ${p.from} -> ${p.to} (incompatible interface kinds or message types?).`, m);
     }
     return { success: m.errors.length === 0, file: s.file, changed, connection: { from: made.from, to: made.to }, ...m };
+  });
+}
+
+const INTERFACE_KINDS = ['pub', 'sub', 'ss', 'sc', 'as', 'ac'] as const;
+
+export async function addInterface(
+  bridge: Bridge,
+  p: {
+    system_path: string;
+    node: string;
+    interface: string;
+    exposed_name?: string;
+    kind?: (typeof INTERFACE_KINDS)[number];
+  }
+): Promise<ToolOutcome> {
+  return withSystem(bridge, p.system_path, true, async (s) => {
+    const node = findNode(s.graph, p.node);
+    if (!node) return fail(s, `Unknown node '${p.node}'.`, { nodes: systemNodes(s.graph).map((n) => n.args?.nodeName) });
+    const exposed = p.exposed_name || p.interface;
+    // A port the file does not list yet carries a synthetic "__port__" id.
+    const listed = (port: GModelElement) => !String(port.id).includes('__port__');
+    const taken = portsOf(node).find((x) => listed(x) && x.args?.interfaceName === exposed);
+    if (taken) {
+      return fail(s, `'${p.node}.${exposed}' is already listed in the system.`, { node: describeNode(node) });
+    }
+    const declared = portsOf(node).filter(
+      (x) => !listed(x) && x.args?.interfaceName === p.interface && (!p.kind || x.type === `port:${p.kind}`)
+    );
+    if (declared.length === 0) {
+      return fail(s, `Node '${p.node}' has no unlisted ${p.kind ? `'${p.kind}' ` : ''}interface '${p.interface}'.`, { node: describeNode(node) });
+    }
+    if (declared.length > 1) {
+      return fail(s, `'${p.interface}' names several interfaces of '${p.node}'; pass kind (${declared.map((x) => x.type.slice(5)).join(' or ')}).`);
+    }
+    const kind = declared[0].type.slice(5);
+    await runOperation(bridge, s, {
+      kind: 'editRosProperty', elementId: p.node, property: 'exposeInterface', key: p.interface, value: exposed, valueType: kind,
+    });
+    const { changed, graph, markers } = await commit(bridge, s);
+    const after = findNode(graph, p.node);
+    const made = after && portsOf(after).find((x) => listed(x) && x.type === `port:${kind}` && x.args?.interfaceName === exposed);
+    const m = summarizeMarkers(markers);
+    if (!after || !made) return fail(s, `The server did not list '${p.node}.${exposed}'.`, m);
+    return {
+      success: m.errors.length === 0,
+      file: s.file,
+      changed,
+      interface: { ref: `${p.node}.${exposed}`, declared: p.interface, kind: PORT_KIND[made.type], type: made.args?.specName },
+      ...m,
+    };
   });
 }
 
@@ -580,6 +644,19 @@ export function registerSystemTools(server: McpServer, getBridge: () => Bridge =
       to: z.string().describe('Other endpoint, e.g. "planner.scan_in" (usually the subscriber / client side).'),
     },
     async (p) => asResult(await connectInterfaces(getBridge(), p))
+  );
+
+  server.tool(
+    'ros_add_interface',
+    'Lists an interface of a node instance in the "interfaces:" section of a .rossystem, so the system (and systems that include it) can use it without a connection, optionally under another exposed name. The interface must be declared by the node type or an attached plugin. An exposed name that differs from the declared one renames the interface at launch only for interfaces that a connection uses.',
+    {
+      system_path: systemPath,
+      node: z.string().describe('Node instance name, e.g. "lidar".'),
+      interface: z.string().describe('Interface name as declared in the .ros2 model, e.g. "scan".'),
+      exposed_name: z.string().optional().describe('Name to list it under (default: the declared name).'),
+      kind: z.enum(INTERFACE_KINDS).optional().describe('Needed when the name is shared by interfaces of different kinds.'),
+    },
+    async (p) => asResult(await addInterface(getBridge(), p))
   );
 
   server.tool(

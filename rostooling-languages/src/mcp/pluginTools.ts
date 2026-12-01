@@ -10,6 +10,7 @@ import { HeadlessLspClient } from './HeadlessLspClient.js';
 import {
   cleanOppositeLanguageFiles,
   deletePrunedFiles,
+  distroWarnings,
   processAndWriteFiles,
   scanExistingFiles,
 } from './PostProcessor.js';
@@ -620,7 +621,7 @@ export function registerPluginTools(
                 skippedFiles: postRes.skippedFiles,
                 pluginFiles: Object.keys(res.pluginFiles || {}).map((k) => k.replace(/^DEFAULT_OUTPUT\/?/, '')),
                 prunedFiles: prunedDeleted,
-                warnings: res.warnings || [],
+                warnings: [...distroWarnings(ros_distro, res.distro), ...(res.warnings || [])],
                 notices: res.notices || [],
                 errors: postRes.errors,
               },
