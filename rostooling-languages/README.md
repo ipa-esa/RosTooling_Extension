@@ -188,6 +188,28 @@ Or if installed globally via npm:
 
 ---
 
+## Using plugins
+
+RosTooling supports third-party `RosToolingPlugin` JAR extensions without hardcoding any plugin list or downloading external binaries automatically.
+
+1. **Discover and enable plugins**:
+   * Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`) and run **RosTooling: Manage Plugins...** (`rostooling.managePlugins`), or open the **RosTooling Plugins** view in the VS Code Explorer when working in a ROS workspace.
+   * Choose **Add plugin JAR or folder…** to point `rostooling-languages.plugins.paths` at a plugin `.jar` file or directory containing plugin JARs. Both absolute paths, workspace-relative paths, and `${workspaceFolder}` variables are supported.
+   * Compatible plugins declare metadata in `META-INF/rostooling-plugin.properties` so RosTooling can list their ID, version, summary, supported core range, and optional documentation without loading plugin Java classes until you enable them.
+2. **Where settings live**:
+   * **Workspace settings** (`.vscode/settings.json`): applies only to the current workspace and can be shared with a team.
+   * **User settings**: applies across all workspaces you open.
+   * When enabling a plugin interactively, RosTooling asks which scope to save into, restarts both the LSP and GLSP servers, and updates configured AI agent MCP entries (`--plugins-dir` and `--enable-plugins`).
+3. **Security, Workspace Trust & Approval Store**:
+   * Enabling a plugin runs Java code from that JAR with your user permissions. Only enable plugins from sources you trust.
+   * **Untrusted workspaces**: Workspace `plugins.paths` and `plugins.enabled` settings in `.vscode/settings.json` are blocked until you grant Workspace Trust.
+   * **SHA-256 approval file (`~/.rostooling/trusted-plugins.json`)**: RosTooling core enforces JAR SHA-256 verification before loading any external JAR into its isolated per-JAR cache. Before a plugin JAR is activated for the first time (or after its JAR file changes on disk), VS Code shows the file name and SHA-256 fingerprint for confirmation and records the approval atomically in `~/.rostooling/trusted-plugins.json`. Unlabeled JARs can be approved individually via the **Approve JAR** action in the **RosTooling Plugins** view. The `rostooling-mcp` server launches core directly and therefore receives the exact same core approval check.
+4. **Documentation & Diagnostics**:
+   * Use **Open Documentation** in the **RosTooling Plugins** view context menu to view plugin-supplied Markdown documentation inside VS Code's standard Markdown preview.
+   * A JAR without `META-INF/rostooling-plugin.properties` (with `id`, `version`, `summary` and `pluginApiVersionRange`) is shown in the **RosTooling Plugins** view as `Cannot load: no plugin metadata` and is never loaded, so it cannot be enabled by entering its ID. **Show Load Error** gives the reason.
+
+---
+
 ## Requirements
 
 * **Visual Studio Code**: version 1.107.0 or later.

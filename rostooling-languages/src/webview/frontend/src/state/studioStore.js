@@ -94,6 +94,8 @@ const state = {
   typeIndex: init.typeIndex,
 
   selectedNodeId: init.mode === 'component' ? init.project.nodes?.[0]?.id || null : null,
+  /** Package view: the selected plugin base (its element id), shown instead of a node. */
+  selectedBaseId: null,
   selectedEdgeId: null,
   selectedSubsystemRef: null,
   selectedProcessName: null,
@@ -140,8 +142,28 @@ function reconcileSelection() {
   if (state.selectedNodeId && !exists(state.selectedNodeId)) {
     state.selectedNodeId = state.mode === 'component' ? nodes[0]?.id || null : null;
   }
+  if (state.selectedBaseId) {
+    const bases = Object.values(state.project.packages || {}).flatMap((p) => p.viewData?.pluginBases || []);
+    if (!bases.some((b) => b.id === state.selectedBaseId)) state.selectedBaseId = null;
+  }
   if (state.selectedEdgeId && !(state.project.connections || []).some((c) => c.id === state.selectedEdgeId)) {
     state.selectedEdgeId = null;
+  }
+}
+
+/** The createNode request awaiting its model update ({ name, from }); the server drops it silently when `from` does not resolve. */
+let pendingNodeCreate = null;
+
+function verifyPendingNodeCreate() {
+  const req = pendingNodeCreate;
+  pendingNodeCreate = null;
+  if (!req) return;
+  if (!(state.project.nodes || []).some((n) => n.label === req.name)) {
+    showToast(
+      `Could not add node "${req.name}": "${req.from}" does not name a .ros2 model the server can find ` +
+        `(workspace or catalogue).`,
+      true,
+    );
   }
 }
 
@@ -152,6 +174,7 @@ registerHostMessageListener({
     state.markers = markers || [];
     if (project) state.project = project;
     state.pending = 0;
+    verifyPendingNodeCreate();
     reconcileSelection();
     emitChange();
     autoConnectOnModelUpdate();
@@ -391,6 +414,8 @@ export function deleteElements(elementIds) {
 }
 
 export function createRosNode({ nodeName, from, namespace }) {
+  // Only a node with a `from` can be rejected by the server; remember it to report a rejection.
+  pendingNodeCreate = from && nodeName ? { name: nodeName, from } : null;
   return dispatchOperation({
     kind: 'createNode',
     elementTypeId: 'node:ros-node',

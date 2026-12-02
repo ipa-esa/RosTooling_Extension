@@ -79,16 +79,26 @@ export async function openModelSession(
 /**
  * Commits the server's pending AST mutations: the server returns the surgical edits and the
  * resulting text, which is written (headless use) and re-parsed for verification + markers.
+ * A text that does not parse is not written, so a failed edit leaves the model as it was.
+ * `allowIncomplete` is for the one element that cannot parse until it gets content (an empty
+ * plugin library).
  */
 export async function commitModel(
   bridge: Bridge,
-  s: ModelSession
+  s: ModelSession,
+  { allowIncomplete = false }: { allowIncomplete?: boolean } = {}
 ): Promise<{ changed: boolean; graph: GGraph; markers: GlspMarker[] }> {
   const res = await bridge.requestTextEdits(s.clientId);
   if (res.baseText !== s.diskText) {
     throw new Error(`${path.basename(s.file)} changed on disk while it was being edited; retry the call.`);
   }
   const changed = res.newText !== res.baseText;
+  if (changed && !allowIncomplete && res.syntaxErrors?.length) {
+    throw new Error(
+      `${path.basename(s.file)} was not changed: the edited model would not parse (${res.syntaxErrors.join('; ')}). ` +
+        'If the file already has syntax errors, fix or restore it first.'
+    );
+  }
   if (changed) {
     await fsp.writeFile(s.file, res.newText, 'utf-8');
     s.diskText = res.newText;

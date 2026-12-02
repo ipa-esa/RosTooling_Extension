@@ -5,6 +5,69 @@ All notable changes to the "rostooling-languages" extension will be documented i
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [2.6.0] - 2026-12-02
+
+Bundles RosTooling 3.6.0 (see its changelog for the language and generator changes, including `launchArguments:` on `fromFile:` systems and fixed-size arrays in `.ros` specs). Models written for 2.5.x open and validate as before.
+
+**Preview:** plugin support (the RosTooling Plugins view, `@` extension blocks and the plugin MCP tools) is a preview and may change in a minor release. Plugins such as the BehaviorTree and Docker plugins are not part of this extension.
+
+**After updating:** restart VS Code and every agent session that uses the RosTooling MCP server. A diagram server started by the previous version may still listen on port 5008 and is reused (see Known issues).
+
+### Added
+- **Plugin bases, slots and slot attachments** (preview): the MCP tools `ros2_add_plugin_base` and `ros_attach_plugins`; `ros2_add_plugin` references a base as `"<package>.<Base>"`, `ros2_add_plugin_slot` takes `multiple` and a default, and `ros_add_node` returns each node's slots. Studio shows nodes, plugin libraries and plugin bases separately, with editors for plugins, bases and slots, plugin badges and `@` blocks. The new keywords (`pluginbases`, `slots`, ...) are highlighted.
+- **Fixed-size and bounded arrays in Studio**: a message field typed `T[N]` or `T[<=N]` counts as an array in the diagram, the catalogue and the comm-objects view, which has a size box next to the `[]` checkbox.
+- **Completion and hover inside quoted references** (RosTooling 3.6.0).
+- **Agent skills**: the bundled skills include `ros-bt` and `ros-docker` and the `extract_docker.py` scanner; skill script paths are rewritten on install.
+- **`launchArguments:`** is highlighted in `.rossystem` files.
+- **`ros_add_interface`** (MCP): lists a node interface in a `.rossystem` `interfaces:` section without a connection, optionally under another name.
+- **`ros_batch`** (MCP): runs several model editing tools in one call, with one short result per operation. Not atomic.
+- **Interactive Plugin Discovery, Explorer View & Security Controls**:
+  - Added the `RosTooling: Manage Plugins...` (`rostooling.managePlugins`) Command Palette picker displaying discovered plugins passively from `META-INF/rostooling-plugin.properties` (`rostooling.listDiscoveredPlugins`), supporting enabling/disabling compatible plugins, adding plugin JARs or folders, opening plugin settings, and writing to Workspace or User settings.
+  - Added the **RosTooling Plugins** Explorer view (`rostooling.pluginsView`) in ROS workspaces with status icons, refresh/manage actions, inline **Approve JAR** / **Enable** / **Disable** / **Load Error**, and sandboxed Markdown documentation preview (`rostooling.getPluginDocumentation` / `rostooling.openPluginDocs`).
+  - Integrated core's SHA-256 approval store (`~/.rostooling/trusted-plugins.json`), displaying `fileName` and `sha256` from core on first enable, JAR change, or **Approve JAR**, atomically updating `trustStorePath`, and performing one-time idempotent migration from deprecated `rostooling-languages.plugins.trustedChecksums` alongside VS Code Workspace Trust enforcement.
+  - Shared `${workspaceFolder}` and workspace-relative plugin path resolution (`src/plugins/pluginPaths.ts`) across LSP, GLSP, and `AgentSkillInstaller` MCP configurations (`--plugins-dir` / `--enable-plugins` synchronization and automatic LSP/GLSP restart).
+- **Client Output Root Propagation (`outputRoot`)**:
+  - Passed `src-gen/<pkg>` (package generation) and `src-gen` (system generation) as the optional `outputRoot` argument across `extension.ts`, `server.ts`, and `pluginTools.ts` so plugins can read prior plugin-owned files via `GenerationContext.readOwnedFile(...)` before `deletePrunedFiles` runs.
+- **Plugin Notice Propagation (`notices`)**:
+  - Surfaced `GenerationContext.addNotice(...)` messages in the `notices` field of `generate_ros2_wrappers`, `generate_rossystem_code`, and `generate_plugin_outputs` MCP responses and displayed them via `window.showInformationMessage` in VS Code without blocking output.
+- **Generic `@` Extension Blocks & Plugin MCP Tools**:
+  - Added syntax highlighting for `@<name>:` blocks in `.ros`, `.ros2`, and `.rossystem` TextMate grammars.
+  - Added generic plugin MCP tools (`ros_list_plugins`, `ros_get_extension_block`, `ros_set_extension_block`, `generate_plugin_outputs`) alongside dynamic registration of `<plugin_prefix>__<tool>` tools, schema-derived `<plugin_prefix>__set_<block>` typed block tools, and `rostooling://plugin/<id>/docs` MCP documentation resources.
+  - Forwarded plugin configuration to the Java language server via `--plugins-dir` / `--enable-plugins` CLI flags and VS Code settings (`rostooling-languages.plugins.paths`, `rostooling-languages.plugins.enabled`).
+
+### Changed
+- **Safe File Pruning & Bundled RosTooling 3.6.0 Server**:
+  - Unified prune-before-write file ordering across extension and MCP generation commands and restricted `deletePrunedFiles` strictly to `config/<plugin-folder>/`, `launch/<plugin-folder>/`, and `plugins/<plugin-folder>/`.
+  - Propagated plugin generation warnings (including preserved user-owned `setup.py` warnings) through MCP and extension outputs.
+  - Updated the bundled Java language/GLSP server to RosTooling 3.6.0 (including plugin SPI support and Xtext `STRING` escaping in GLSP parameter serialization).
+
+### Fixed
+- **`ros_set_parameter`** takes a list for array parameters instead of writing it as a string.
+- **`ros2_remove_element` on a plugin** removed the whole library with all its plugins. It now removes that plugin only (needs the matching core).
+- **A publisher and a subscriber with one name**: `ros2_add_interface` accepts both. `ros2_remove_element`, `ros2_set_qos` and `ros2_set_property` take `kind` to choose, and `ros_connect_interfaces` picks the kinds that fit.
+- **Existing `package.xml`**: regeneration adds the dependencies it lacks (a node or subsystem added later). No other line changes.
+- **`ros_distro: auto`**: the generator tools warn when it resolves to a distribution other than the server's `ROS_DISTRO`.
+- **Empty MCP errors**: a failing tool always says what failed.
+- **Blank diagram**: an error that stops the diagram from being drawn is shown as a notification.
+- A model reload and its markers no longer take the reply to an earlier operation that is still in flight, which on a slow machine reported a resolved catalogue type as unresolved. A reload that gets no reply within 30 s now fails instead of returning the previous model.
+- **Models that would not parse**: the MCP tools and the visual editor no longer write an edit whose result would not parse; they report the syntax errors instead.
+- **Removing names with `/` or `.`**: `ros2_remove_element` removes interfaces and parameters whose names contain `/` or `.`.
+- **Array parameters**: `ros2_add_parameter` takes `Array[Double]` and the like, writes the default (a bare `Array` takes its element type from it) and fails when the default does not fit, instead of writing `Array [ String ]` without it.
+- **Diagram export of systems with subsystems**: `export_system_diagram` lists the nodes of subsystems and names connected ports as `subsystem::node.interface`; subsystems inside subsystems are drawn.
+- **Install AI Agent Skills**: the progress notification closes when the installation ends, and its title no longer shows an icon code.
+- **Catalogue after a server reconnect**: the Model Catalogue keeps updating after the model server reconnects.
+- **Import Node in Studio**: a rejected `createNode` is reported instead of failing silently.
+
+### Known issues
+- A diagram server from a previous version that still listens on port 5008 (for example one started by an agent's `rostooling-mcp`) is reused without a version check, so the diagram may behave like the old version. Stop that process, then reload the window.
+- Model Catalogue: searching in **Import Subsystem** updates the counter but may leave the list unfiltered. Scroll to the entry instead.
+- Enabling a plugin in `rostooling-languages.plugins.enabled` takes effect only after a window restart, and a model with an `@` block of a disabled plugin generates without a hint.
+- Regenerating a system adds missing dependencies to an existing `package.xml` but does not remove stale ones. Delete `package.xml` to regenerate it completely.
+- `ros_set_system_property` cannot set `launchArguments:`; edit the `.rossystem` text.
+- In the system diagram, collapsed subsystem frames hide the connections between them, and a subsystem's own connections are not drawn in a parent diagram.
+
 ## [2.5.1] - 2026-11-18
 
 ### Fixed

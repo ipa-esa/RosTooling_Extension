@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
+import { addMissingDependencies } from './packageXml.js';
 
 export interface PostProcessResult {
   writtenFiles: string[];
@@ -303,6 +304,21 @@ export async function ensureLaunchDepsInPackageXml(srcGenDir: string, pkgName: s
 }
 
 /**
+ * 'auto' follows the server's own ROS_DISTRO. A server without one (started by an IDE or an agent)
+ * takes the newest LTS, which may rewrite a package generated for another distribution.
+ */
+export function distroWarnings(requested: string | undefined, resolved: string | undefined): string[] {
+  if ((requested || 'auto') !== 'auto' || !resolved || resolved === process.env.ROS_DISTRO) {
+    return [];
+  }
+  return [
+    `ros_distro 'auto' resolved to '${resolved}' because this server's ROS_DISTRO is ` +
+      `${process.env.ROS_DISTRO ? `'${process.env.ROS_DISTRO}'` : 'not set'}. If the package targets another ` +
+      'distribution, regenerate with ros_distro set to it.',
+  ];
+}
+
+/**
  * Processes and writes generated files to srcGenDir while enforcing overwrite protections
  * and cleaning build configurations.
  */
@@ -415,7 +431,13 @@ export async function processAndWriteFiles(
         try {
           const existingText = await fsp.readFile(filePath, 'utf-8');
           if (existingText.includes('<depend>') || existingText.includes('<buildtool_depend>')) {
-            result.skippedFiles.push(cleanPath);
+            const merged = addMissingDependencies(existingText, content);
+            if (merged === existingText) {
+              result.skippedFiles.push(cleanPath);
+            } else {
+              await fsp.writeFile(filePath, merged, 'utf-8');
+              result.writtenFiles.push(cleanPath);
+            }
             continue;
           }
         } catch {
@@ -458,4 +480,52 @@ export async function processAndWriteFiles(
   }
 
   return result;
+}
+
+/**
+ * Second safeguard ensuring {@link deletePrunedFiles} only deletes paths inside a plugin's
+ * namespaced output folders ({@code <pkg>/config/<plugin-folder>/...},
+ * {@code <pkg>/launch/<plugin-folder>/...}, or {@code <pkg>/plugins/<plugin-folder>/...}).
+ */
+export function isPluginOwnedPrunePath(relPath: string): boolean {
+  const cleanRel = relPath.replace(/\\/g, '/').replace(/^DEFAULT_OUTPUT\/?/, '').replace(/^\/+/, '').trim();
+  if (!cleanRel || path.isAbsolute(cleanRel)) {
+    return false;
+  }
+  const rawSegments = cleanRel.split('/').filter(Boolean);
+  if (rawSegments.length < 4 || rawSegments.some((s) => s === '.' || s === '..')) {
+    return false;
+  }
+  const [, folder, pluginFolder] = rawSegments;
+  if (folder !== 'config' && folder !== 'launch' && folder !== 'plugins') {
+    return false;
+  }
+  return /^[A-Za-z0-9_-]+$/.test(pluginFolder);
+}
+
+/**
+ * Deletes stale plugin files returned by Java generators within {@code srcGenDir}, ignoring
+ * unsafe paths that attempt traversal outside {@code srcGenDir} or point outside plugin-owned folders.
+ */
+export async function deletePrunedFiles(
+  srcGenDir: string,
+  prunedFiles?: string[]
+): Promise<string[]> {
+  const deleted: string[] = [];
+  if (!prunedFiles || prunedFiles.length === 0) {
+    return deleted;
+  }
+  const resolvedRoot = path.resolve(srcGenDir);
+  for (const rel of prunedFiles) {
+    const cleanRel = rel.replace(/\\/g, '/').replace(/^DEFAULT_OUTPUT\/?/, '').replace(/^\/+/, '').trim();
+    if (!isPluginOwnedPrunePath(cleanRel)) {
+      continue;
+    }
+    const targetFile = path.resolve(resolvedRoot, cleanRel);
+    if (targetFile.startsWith(resolvedRoot + path.sep) && fs.existsSync(targetFile)) {
+      await fsp.unlink(targetFile).catch(() => undefined);
+      deleted.push(cleanRel);
+    }
+  }
+  return deleted;
 }

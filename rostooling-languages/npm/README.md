@@ -42,7 +42,8 @@ MCP client configuration (stdio):
   `ros2_add_parameter`, `ros2_set_qos`, `ros2_set_property`, `ros2_remove_element`.
 - `.rossystem` authoring: `ros_add_node`, `ros_add_subsystem`, `ros_set_system_property`,
   `ros_connect_interfaces`, `ros_auto_connect` (dry run, then apply chosen candidates),
-  `ros_set_parameter`, `ros_add_process`, `ros_remove_element`, `export_system_diagram`.
+  `ros_set_parameter`, `ros_add_interface`, `ros_add_process`, `ros_remove_element`, `export_system_diagram`.
+- Several edits in one call: `ros_batch` (short replies; not atomic).
 
 `rostooling-mcp --help` lists them with a short description each.
 

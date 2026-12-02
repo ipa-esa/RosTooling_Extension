@@ -14,7 +14,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
  */
 
 const EXT_ROOT = path.resolve(__dirname, '..', '..');
-const JAR = path.join(EXT_ROOT, 'server', 'rostooling_extension-2.5.1.jar');
+const JAR = path.join(EXT_ROOT, 'server', 'rostooling_extension-2.6.0.jar');
 // RT_MCP_BIN runs the suite against an installed rostooling-mcp package, which finds its bundled JAR.
 const BIN = process.env.RT_MCP_BIN || path.join(EXT_ROOT, 'bin', 'rostooling-mcp.js');
 const BIN_ARGS = process.env.RT_MCP_BIN ? [BIN] : [BIN, '--jar', JAR];
@@ -234,6 +234,50 @@ suite('MCP semantic system tools (Block 5 gate)', function () {
     // Node cards are labelled with their namespace; the process frame with its name.
     for (const n of ['>lidar<', '>perception/detector<', '>planner<', 'perception_container']) assert.ok(svg.includes(n), `SVG shows ${n}`);
     assert.strictEqual((svg.match(/<svg/g) || []).length, 1);
+  });
+
+  test('the diagram export reports the nodes of subsystems, nested ones included', async () => {
+    fs.writeFileSync(path.join(dir, 'chat_inner.rossystem'), `chat_inner:
+  nodes:
+    talker:
+      from: "chat_nodes.talker"
+      interfaces:
+        - chatter: pub-> "talker::chatter"
+`);
+    fs.writeFileSync(path.join(dir, 'chat_middle.rossystem'), `chat_middle:
+  subSystems:
+    chat_inner
+`);
+    const top = path.join(dir, 'chat_top.rossystem');
+    fs.writeFileSync(top, `chat_top:
+  subSystems:
+    chat_middle
+  nodes:
+    listener:
+      from: "chat_nodes.listener"
+      interfaces:
+        - chatter: sub-> "listener::chatter"
+  connections:
+    - [ "chat_middle::chat_inner::talker::chatter" , "listener::chatter" ]
+`);
+    const out = (await ok('export_system_diagram', { system_path: top })) as Outcome & {
+      svgPath: string; nodes: { name: string }[]; connections: { from: string; to: string }[];
+    };
+    assert.deepStrictEqual(out.nodes.map((n) => n.name).sort(), ['chat_middle::chat_inner::talker', 'listener']);
+    assert.deepStrictEqual(out.connections, [{ from: 'chat_middle::chat_inner::talker.chatter', to: 'listener.chatter' }]);
+    assert.ok(fs.readFileSync(out.svgPath, 'utf-8').includes('talker'));
+  });
+
+  test('ros_add_interface lists a declared interface under an exposed name', async () => {
+    const sys = path.join(dir, 'chat_expose.rossystem');
+    await ok('ros_add_node', { system_path: sys, node_name: 'listener', from: 'chat_nodes.listener', system_name: 'chat_expose' });
+    const added = await ok('ros_add_interface', { system_path: sys, node: 'listener', interface: 'chatter', exposed_name: 'heard' });
+    assert.deepStrictEqual((added.interface as { ref: string; kind: string }).ref, 'listener.heard');
+    const text = fs.readFileSync(sys, 'utf-8');
+    assert.match(text, /"?heard"?: sub-> "listener::chatter"/);
+    const again = await call('ros_add_interface', { system_path: sys, node: 'listener', interface: 'chatter', exposed_name: 'heard' });
+    assert.ok(!again.success && /already listed/.test(String(again.error)), JSON.stringify(again));
+    assert.strictEqual(fs.readFileSync(sys, 'utf-8'), text);
   });
 
   test('auto-connect: receivers decide; dry run, apply a subset, second server for a client rejected', async () => {

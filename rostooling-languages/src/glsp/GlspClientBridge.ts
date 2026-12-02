@@ -24,6 +24,7 @@ import {
   RosField,
   RosLifecycleState,
 } from '../model/RosModelTypes';
+import { readViewData } from './RosViewData';
 
 export interface GPoint {
   x: number;
@@ -90,14 +91,19 @@ export interface GlspBridgeOptions {
 interface SessionSubscription {
   clientId: string;
   sourceUri: string;
+  /** How to initialize the session on the server, again for every new connection. */
+  init?: { diagramType: string; clientActionKinds: string[] };
+  /** Whether the server has parsed a model for this session, and from which unsaved text. */
+  hasModel?: boolean;
+  sourceText?: string;
   latestGraph?: GGraph;
   latestMarkers: GlspMarker[];
   onModelUpdate?: (graph: GGraph) => void;
   onMarkersUpdate?: (markers: GlspMarker[]) => void;
   /** Proxy sessions (Sprotty/GLSP client in the webview) receive every server action raw. */
   onRawAction?: (action: GlspAction) => void;
-  pendingModelResolvers: ((graph: GGraph) => void)[];
-  pendingMarkerResolvers: ((markers: GlspMarker[]) => void)[];
+  pendingModelResolvers: PendingReply<GGraph>[];
+  pendingMarkerResolvers: PendingReply<GlspMarker[]>[];
 }
 
 const CLIENT_ACTION_KINDS = [
@@ -182,6 +188,8 @@ export interface RosTextEditsResult {
   baseText: string;
   newText: string;
   edits: { offset: number; length: number; text: string }[];
+  /** Syntax errors of `newText`; empty when it parses (absent from older servers). */
+  syntaxErrors?: string[];
 }
 
 /** One model file as described by the Java server's `requestRosIndex` action. */
@@ -218,6 +226,27 @@ export interface RosIndexFile {
 
 const UTILITY_CLIENT_ID = 'rostooling_utility_session';
 
+const MODEL_TIMEOUT_MS = 30000;
+const MARKERS_TIMEOUT_MS = 10000;
+
+/**
+ * A caller waiting for a model or markers. With a `requestId` only the reply to that request
+ * counts: the server also pushes both after each operation, and such a push can still arrive
+ * after the next request was sent. Without one, the next model of the session resolves it.
+ */
+interface PendingReply<T> {
+  requestId?: string;
+  resolve: (value: T) => void;
+}
+
+function resolvePending<T>(pending: PendingReply<T>[], responseId: unknown, value: T): void {
+  const due = pending.filter((p) => p.requestId === undefined || p.requestId === responseId);
+  for (const p of due) {
+    pending.splice(pending.indexOf(p), 1);
+    p.resolve(value);
+  }
+}
+
 export class GlspClientBridge {
   private static instance: GlspClientBridge | null = null;
 
@@ -236,7 +265,10 @@ export class GlspClientBridge {
   private sessions = new Map<string, SessionSubscription>();
   private reqCounter = 0;
   private pendingResponses = new Map<string, (action: GlspAction) => void>();
-  private utilitySessionReady: Promise<void> | null = null;
+  /** Server sessions live and die with a connection: what has been set up on each one. */
+  private sessionSetups = new WeakMap<MessageConnection, Map<string, Promise<void>>>();
+  private hasConnected = false;
+  private reconnectListeners = new Set<() => void>();
   private initializeResult: unknown = null;
 
   public static getInstance(options?: GlspBridgeOptions): GlspClientBridge {
@@ -323,8 +355,13 @@ export class GlspClientBridge {
     });
 
     conn.onClose(() => {
-      this.connection = null;
-      this.isServerInitialized = false;
+      // A late close of a replaced connection must not drop its successor.
+      if (this.connection === conn) {
+        this.connection = null;
+        this.isServerInitialized = false;
+      }
+      // Rejects requests still waiting on this connection instead of leaving them hanging.
+      conn.dispose();
     });
 
     conn.listen();
@@ -339,6 +376,56 @@ export class GlspClientBridge {
 
     this.connection = conn;
     this.isServerInitialized = true;
+    if (this.hasConnected) {
+      setImmediate(() => this.reconnectListeners.forEach((listener) => listener()));
+    }
+    this.hasConnected = true;
+    return conn;
+  }
+
+  /** Called after a lost or restarted connection has been replaced by a new one. */
+  public onDidReconnect(listener: () => void): { dispose(): void } {
+    this.reconnectListeners.add(listener);
+    return { dispose: () => this.reconnectListeners.delete(listener) };
+  }
+
+  /** Runs `setup` once per connection and client id; a failed setup is tried again next time. */
+  private setUpOnce(conn: MessageConnection, clientId: string, setup: () => Promise<void>): Promise<void> {
+    let setups = this.sessionSetups.get(conn);
+    if (!setups) {
+      setups = new Map();
+      this.sessionSetups.set(conn, setups);
+    }
+    let done = setups.get(clientId);
+    if (!done) {
+      done = setup();
+      setups.set(clientId, done);
+      done.catch(() => setups.delete(clientId));
+    }
+    return done;
+  }
+
+  /**
+   * The current connection, with the client's session set up on it. On a new connection the
+   * session is initialized again and the model it last parsed (possibly unsaved) is re-read.
+   */
+  private async connectedSession(clientId: string): Promise<MessageConnection> {
+    const conn = await this.ensureConnected();
+    const sub = this.sessions.get(clientId);
+    if (sub?.init) {
+      const init = sub.init;
+      await this.setUpOnce(conn, clientId, async () => {
+        await conn.sendRequest('initializeClientSession', {
+          clientSessionId: clientId,
+          diagramType: init.diagramType,
+          clientActionKinds: init.clientActionKinds,
+          args: { sourceUri: sub.sourceUri },
+        });
+        if (sub.hasModel) {
+          await this.sendModelRequest(conn, sub, sub.sourceUri, sub.sourceText);
+        }
+      });
+    }
     return conn;
   }
 
@@ -399,6 +486,8 @@ export class GlspClientBridge {
       '--add-opens=java.base/java.lang=ALL-UNNAMED',
       '--add-opens=java.base/java.util=ALL-UNNAMED',
       `-Drostooling.catalogue.path=${this.cataloguePath}`,
+      ...(process.env.ROS_PLUGINS_DIR ? [`-Dros.plugins.dir=${process.env.ROS_PLUGINS_DIR}`] : []),
+      ...(process.env.ROS_PLUGINS_ENABLED ? [`-Dros.plugins.enabled=${process.env.ROS_PLUGINS_ENABLED}`] : []),
       '-XX:TieredStopAtLevel=1',
       '-Xms128m',
       '-Xmx1024m',
@@ -447,7 +536,9 @@ export class GlspClientBridge {
         }
       });
       proc.once('exit', () => {
-        this.serverProcess = null;
+        if (this.serverProcess === proc) {
+          this.serverProcess = null;
+        }
       });
     });
   }
@@ -473,19 +564,13 @@ export class GlspClientBridge {
       const newRoot = action.newRoot as GGraph | undefined;
       if (newRoot) {
         sub.latestGraph = newRoot;
-        while (sub.pendingModelResolvers.length > 0) {
-          const resolve = sub.pendingModelResolvers.shift();
-          resolve?.(newRoot);
-        }
+        resolvePending(sub.pendingModelResolvers, responseId, newRoot);
         sub.onModelUpdate?.(newRoot);
       }
     } else if (action.kind === 'setMarkers') {
       const markers = (action.markers as GlspMarker[]) || [];
       sub.latestMarkers = markers;
-      while (sub.pendingMarkerResolvers.length > 0) {
-        const resolve = sub.pendingMarkerResolvers.shift();
-        resolve?.(markers);
-      }
+      resolvePending(sub.pendingMarkerResolvers, responseId, markers);
       sub.onMarkersUpdate?.(markers);
     }
   }
@@ -504,7 +589,6 @@ export class GlspClientBridge {
     onModelUpdate?: (graph: GGraph) => void,
     onMarkersUpdate?: (markers: GlspMarker[]) => void
   ): Promise<{ graph: GGraph; markers: GlspMarker[] }> {
-    const conn = await this.ensureConnected();
     const sourceUri = GlspClientBridge.toFileUri(filePathOrUri);
 
     let sub = this.sessions.get(clientId);
@@ -512,6 +596,7 @@ export class GlspClientBridge {
       sub = {
         clientId,
         sourceUri,
+        init: { diagramType: 'ros-system-diagram', clientActionKinds: CLIENT_ACTION_KINDS },
         latestMarkers: [],
         onModelUpdate,
         onMarkersUpdate,
@@ -519,13 +604,6 @@ export class GlspClientBridge {
         pendingMarkerResolvers: [],
       };
       this.sessions.set(clientId, sub);
-
-      await conn.sendRequest('initializeClientSession', {
-        clientSessionId: clientId,
-        diagramType: 'ros-system-diagram',
-        clientActionKinds: CLIENT_ACTION_KINDS,
-        args: { sourceUri },
-      });
     } else {
       sub.sourceUri = sourceUri;
       sub.onModelUpdate = onModelUpdate;
@@ -546,17 +624,16 @@ export class GlspClientBridge {
       return [];
     }
     const conn = await this.ensureConnected();
-    if (!this.utilitySessionReady) {
-      this.utilitySessionReady = conn
+    await this.setUpOnce(conn, UTILITY_CLIENT_ID, () =>
+      conn
         .sendRequest('initializeClientSession', {
           clientSessionId: UTILITY_CLIENT_ID,
           diagramType: 'ros-system-diagram',
           clientActionKinds: CLIENT_ACTION_KINDS,
           args: {},
         })
-        .then(() => undefined);
-    }
-    await this.utilitySessionReady;
+        .then(() => undefined)
+    );
     const requestId = `req_index_${++this.reqCounter}`;
     const response = new Promise<GlspAction>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -597,11 +674,14 @@ export class GlspClientBridge {
     onMarkersUpdate?: (markers: GlspMarker[]) => void
   ): Promise<void> {
     const conn = await this.ensureConnected();
+    // The client asked for a fresh session, even if this id was set up before.
+    this.sessionSetups.get(conn)?.delete(clientId);
     const sourceUri = GlspClientBridge.toFileUri(sourceFile);
     const kinds = Array.from(new Set([...clientActionKinds, ...CLIENT_ACTION_KINDS]));
     this.sessions.set(clientId, {
       clientId,
       sourceUri,
+      init: { diagramType, clientActionKinds: kinds },
       latestMarkers: [],
       onModelUpdate,
       onMarkersUpdate,
@@ -609,17 +689,18 @@ export class GlspClientBridge {
       pendingModelResolvers: [],
       pendingMarkerResolvers: [],
     });
-    await conn.sendRequest('initializeClientSession', {
-      clientSessionId: clientId,
-      diagramType,
-      clientActionKinds: kinds,
-      args: { sourceUri },
-    });
+    await this.connectedSession(clientId);
   }
 
   /** Forwards an action unchanged to the server (fire-and-forget, GLSP `process`). */
   public async sendAction(clientId: string, action: GlspAction): Promise<void> {
-    const conn = await this.ensureConnected();
+    const conn = await this.connectedSession(clientId);
+    const sub = this.sessions.get(clientId);
+    if (sub && action.kind === 'requestModel') {
+      const options = (action.options || {}) as { sourceText?: string };
+      sub.hasModel = true;
+      sub.sourceText = options.sourceText;
+    }
     await conn.sendNotification('process', { clientId, action });
   }
 
@@ -628,7 +709,7 @@ export class GlspClientBridge {
    * edits instead of writing the file (applied by the extension as an undoable WorkspaceEdit).
    */
   public async requestTextEdits(clientId: string, timeoutMs = 20000): Promise<RosTextEditsResult> {
-    const conn = await this.ensureConnected();
+    const conn = await this.connectedSession(clientId);
     const requestId = `req_edits_${++this.reqCounter}`;
     const response = new Promise<GlspAction>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -642,11 +723,17 @@ export class GlspClientBridge {
     });
     await conn.sendNotification('process', { clientId, action: { kind: 'requestRosTextEdits', requestId } });
     const action = await response;
+    const sub = this.sessions.get(clientId);
+    if (sub) {
+      // The editor applies these edits, so this is now the text the session stands for.
+      sub.sourceText = String(action.newText ?? '');
+    }
     return {
       sourceUri: String(action.sourceUri || ''),
       baseText: String(action.baseText ?? ''),
       newText: String(action.newText ?? ''),
       edits: (action.edits as RosTextEditsResult['edits']) || [],
+      syntaxErrors: (action.syntaxErrors as string[]) || [],
     };
   }
 
@@ -662,7 +749,7 @@ export class GlspClientBridge {
     selected?: string[],
     timeoutMs = 20000
   ): Promise<RosAutoConnectResult> {
-    const conn = await this.ensureConnected();
+    const conn = await this.connectedSession(clientId);
     const requestId = `req_autoconnect_${++this.reqCounter}`;
     const response = new Promise<GlspAction>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -694,7 +781,7 @@ export class GlspClientBridge {
   }
 
   public async requestModel(clientId: string, filePathOrUri?: string, sourceText?: string): Promise<GGraph> {
-    const conn = await this.ensureConnected();
+    const conn = await this.connectedSession(clientId);
     let sub = this.sessions.get(clientId);
     const sourceUri = GlspClientBridge.toFileUri(filePathOrUri || sub?.sourceUri || '');
     if (!sub) {
@@ -707,27 +794,38 @@ export class GlspClientBridge {
       };
       this.sessions.set(clientId, sub);
     }
-    const session: SessionSubscription = sub;
+    sub.hasModel = true;
+    sub.sourceText = sourceText;
+    return this.sendModelRequest(conn, sub, sourceUri, sourceText);
+  }
 
-    const modelPromise = new Promise<GGraph>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const idx = session.pendingModelResolvers.indexOf(wrappedResolve);
-        if (idx >= 0) session.pendingModelResolvers.splice(idx, 1);
-        if (session.latestGraph) {
-          resolve(session.latestGraph);
-        } else {
-          reject(new Error(`Timed out waiting for GLSP setModel/updateModel on session ${clientId}`));
-        }
-      }, 8000);
-
-      const wrappedResolve = (g: GGraph) => {
-        clearTimeout(timer);
-        resolve(g);
-      };
-      session.pendingModelResolvers.push(wrappedResolve);
-    });
+  private async sendModelRequest(
+    conn: MessageConnection,
+    session: SessionSubscription,
+    sourceUri: string,
+    sourceText?: string
+  ): Promise<GGraph> {
+    const clientId = session.clientId;
 
     const reqId = `req_model_${++this.reqCounter}`;
+    const modelPromise = new Promise<GGraph>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = session.pendingModelResolvers.indexOf(pending);
+        if (idx >= 0) session.pendingModelResolvers.splice(idx, 1);
+        // An older graph would pass for the reloaded model, so there is no fallback.
+        reject(new Error(`Timed out waiting for GLSP setModel/updateModel on session ${clientId}`));
+      }, MODEL_TIMEOUT_MS);
+
+      const pending: PendingReply<GGraph> = {
+        requestId: reqId,
+        resolve: (g) => {
+          clearTimeout(timer);
+          resolve(g);
+        },
+      };
+      session.pendingModelResolvers.push(pending);
+    });
+
     await conn.sendNotification('process', {
       clientId,
       action: {
@@ -746,27 +844,30 @@ export class GlspClientBridge {
   }
 
   public async requestMarkers(clientId: string): Promise<GlspMarker[]> {
-    const conn = await this.ensureConnected();
+    const conn = await this.connectedSession(clientId);
     const sub = this.sessions.get(clientId);
     if (!sub) {
       return [];
     }
 
+    const reqId = `req_markers_${++this.reqCounter}`;
     const markerPromise = new Promise<GlspMarker[]>((resolve) => {
       const timer = setTimeout(() => {
-        const idx = sub.pendingMarkerResolvers.indexOf(wrappedResolve);
+        const idx = sub.pendingMarkerResolvers.indexOf(pending);
         if (idx >= 0) sub.pendingMarkerResolvers.splice(idx, 1);
         resolve(sub.latestMarkers);
-      }, 1500);
+      }, MARKERS_TIMEOUT_MS);
 
-      const wrappedResolve = (m: GlspMarker[]) => {
-        clearTimeout(timer);
-        resolve(m);
+      const pending: PendingReply<GlspMarker[]> = {
+        requestId: reqId,
+        resolve: (m) => {
+          clearTimeout(timer);
+          resolve(m);
+        },
       };
-      sub.pendingMarkerResolvers.push(wrappedResolve);
+      sub.pendingMarkerResolvers.push(pending);
     });
 
-    const reqId = `req_markers_${++this.reqCounter}`;
     await conn.sendNotification('process', {
       clientId,
       action: {
@@ -785,22 +886,24 @@ export class GlspClientBridge {
     action: GlspAction,
     waitForModelUpdate = false
   ): Promise<GGraph | undefined> {
-    const conn = await this.ensureConnected();
+    const conn = await this.connectedSession(clientId);
     const sub = this.sessions.get(clientId);
 
     let modelPromise: Promise<GGraph> | undefined;
     if (waitForModelUpdate && sub) {
       modelPromise = new Promise<GGraph>((resolve) => {
         const timer = setTimeout(() => {
-          const idx = sub.pendingModelResolvers.indexOf(wrappedResolve);
+          const idx = sub.pendingModelResolvers.indexOf(pending);
           if (idx >= 0) sub.pendingModelResolvers.splice(idx, 1);
           resolve(sub.latestGraph || { id: 'root', type: 'graph', children: [] });
         }, 5000);
-        const wrappedResolve = (g: GGraph) => {
-          clearTimeout(timer);
-          resolve(g);
+        const pending: PendingReply<GGraph> = {
+          resolve: (g) => {
+            clearTimeout(timer);
+            resolve(g);
+          },
         };
-        sub.pendingModelResolvers.push(wrappedResolve);
+        sub.pendingModelResolvers.push(pending);
       });
     }
 
@@ -830,7 +933,7 @@ export class GlspClientBridge {
 
   public async disposeSession(clientId: string): Promise<void> {
     this.sessions.delete(clientId);
-    if (this.connection && this.isServerInitialized) {
+    if (this.connection && this.isServerInitialized && this.sessionSetups.get(this.connection)?.delete(clientId)) {
       try {
         await this.connection.sendRequest('disposeClientSession', {
           clientSessionId: clientId,
@@ -846,6 +949,15 @@ export class GlspClientBridge {
     for (const clientId of Array.from(this.sessions.keys())) {
       await this.disposeSession(clientId);
     }
+    await this.disconnect();
+    this.hasConnected = false;
+  }
+
+  /**
+   * Closes the connection (and a server spawned by this bridge) but keeps the open sessions, which
+   * are set up again on the next connection. Used when the servers are restarted.
+   */
+  public async disconnect(): Promise<void> {
     if (this.connection) {
       try {
         this.connection.dispose();
@@ -862,11 +974,21 @@ export class GlspClientBridge {
       }
       this.socket = null;
     }
-    if (this.serverProcess && !this.serverProcess.killed) {
-      this.serverProcess.kill();
-      this.serverProcess = null;
-    }
     this.isServerInitialized = false;
+    const proc = this.serverProcess;
+    if (proc && !proc.killed) {
+      this.serverProcess = null;
+      // Wait for the port to be free, or the next connection could reach the dying server.
+      const exited = new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 5000);
+        proc.once('exit', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      proc.kill();
+      await exited;
+    }
   }
 
   /**
@@ -952,6 +1074,7 @@ export class GlspClientBridge {
         subRef,
         ifaces,
         params,
+        viewData: readViewData(child, 'rosNode'),
         x: child.position?.x,
         y: child.position?.y,
         w: child.size?.width,
@@ -1015,6 +1138,7 @@ export class GlspClientBridge {
       packages: {},
       types: {},
       diagnostics,
+      viewData: readViewData(gGraph, 'system'),
     };
   }
 
@@ -1047,6 +1171,7 @@ export class GlspClientBridge {
         id: pkgEl.id,
         name: pkgName,
         fromGitRepo: String(pkgEl.args?.fromGitRepo || '') || undefined,
+        viewData: readViewData(pkgEl, 'package'),
         artifacts: [],
       };
       packages[pkgName] = pkg;
@@ -1104,6 +1229,7 @@ export class GlspClientBridge {
           backing: 'local',
           ifaces,
           params,
+          viewData: readViewData(nodeEl, 'node') || readViewData(nodeEl, 'plugin'),
         });
         pkg.artifacts.push({ name: artifactName, node: nodeName, isLifecycle: Boolean(nodeEl.args?.isLifecycle), ifaces, params });
       }
@@ -1121,7 +1247,7 @@ export class GlspClientBridge {
             id: f.id,
             type: f.type,
             name: f.name,
-            array: f.type.endsWith('[]'),
+            array: /\[[^\]]*\]$/.test(f.type),
           }));
         }
         types[spec.fullname || `${pkgName}/${spec.category}/${spec.name}`] = {
@@ -1145,6 +1271,7 @@ export class GlspClientBridge {
       packages,
       types,
       diagnostics,
+      viewData: readViewData(gGraph, 'packageSet'),
     };
   }
 }

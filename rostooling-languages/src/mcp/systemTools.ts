@@ -5,6 +5,7 @@ import { z } from 'zod';
 
 import { GGraph, GModelElement, GlspClientBridge, RosAutoConnectResult } from '../glsp/GlspClientBridge.js';
 import { renderDiagramSvg } from '../glsp/GGraphSvgRenderer.js';
+import { readViewData } from '../glsp/RosViewData.js';
 import {
   Bridge,
   ModelSession,
@@ -46,6 +47,17 @@ function systemNodes(graph: GGraph): GModelElement[] {
   return walk(graph, (e) => e.type === 'node:ros-node' && !String(e.id).includes('::'));
 }
 
+/** Every node instance, subsystem members included, with its "outer::inner::" subsystem prefix. */
+function allNodes(element: GModelElement, prefix = ''): { node: GModelElement; prefix: string }[] {
+  return (element.children || []).flatMap((child) => {
+    if (child.type === 'node:ros-node') {
+      return [{ node: child, prefix }];
+    }
+    const inner = child.type === 'node:subsystem' ? `${prefix}${child.args?.subSystemName}::` : prefix;
+    return allNodes(child, inner);
+  });
+}
+
 function findNode(graph: GGraph, name: string): GModelElement | undefined {
   return systemNodes(graph).find((n) => n.args?.nodeName === name);
 }
@@ -54,7 +66,12 @@ function portsOf(node: GModelElement): GModelElement[] {
   return walk(node, (e) => e.type in PORT_KIND);
 }
 
-function describeNode(node: GModelElement): Record<string, unknown> {
+/** The host's plugin slots with the plugins this system attaches to each. */
+function nodeSlots(node: GModelElement) {
+  return readViewData(node, 'rosNode')?.slots || [];
+}
+
+function describeNode(node: GModelElement, prefix = ''): Record<string, unknown> {
   // parametersJson: {name: value} of the node type's declared parameters, overridden by the
   // instance's values.
   let parameters: Record<string, string> = {};
@@ -63,12 +80,16 @@ function describeNode(node: GModelElement): Record<string, unknown> {
   } catch {
     parameters = {};
   }
+  const slots = nodeSlots(node);
+  const plugins = slots.flatMap((sl) => sl.plugins);
   return {
-    name: node.args?.nodeName,
+    name: `${prefix}${node.args?.nodeName}`,
     from: node.args?.from,
     namespace: node.args?.namespace || undefined,
+    ...(plugins.length ? { plugins } : {}),
+    ...(slots.length ? { slots } : {}),
     interfaces: portsOf(node).map((p) => ({
-      ref: `${node.args?.nodeName}.${p.args?.interfaceName}`,
+      ref: `${prefix}${node.args?.nodeName}.${p.args?.interfaceName}`,
       kind: PORT_KIND[p.type],
       type: p.args?.specName,
     })),
@@ -76,19 +97,28 @@ function describeNode(node: GModelElement): Record<string, unknown> {
   };
 }
 
-/** Resolves "node.interface" to the GGraph port of a top-level node. */
-function findPort(graph: GGraph, ref: string): GModelElement | undefined {
+/** The ports "node.interface" names on a top-level node: several when kinds share the name. */
+function findPorts(graph: GGraph, ref: string): GModelElement[] {
   const dot = ref.indexOf('.');
-  if (dot <= 0) return undefined;
+  if (dot <= 0) return [];
   const node = findNode(graph, ref.slice(0, dot));
   const iface = ref.slice(dot + 1);
-  return node ? portsOf(node).find((p) => p.args?.interfaceName === iface) : undefined;
+  return node ? portsOf(node).filter((p) => p.args?.interfaceName === iface) : [];
 }
+
+const PARTNER_KIND: Record<string, string> = {
+  'port:pub': 'port:sub',
+  'port:sub': 'port:pub',
+  'port:ss': 'port:sc',
+  'port:sc': 'port:ss',
+  'port:as': 'port:ac',
+  'port:ac': 'port:as',
+};
 
 function connections(graph: GGraph): { id: string; from: string; to: string }[] {
   const portRef = new Map<string, string>();
-  for (const n of systemNodes(graph)) {
-    for (const p of portsOf(n)) portRef.set(p.id, `${n.args?.nodeName}.${p.args?.interfaceName}`);
+  for (const { node, prefix } of allNodes(graph)) {
+    for (const p of portsOf(node)) portRef.set(p.id, `${prefix}${node.args?.nodeName}.${p.args?.interfaceName}`);
   }
   return walk(graph, (e) => e.type === 'edge:ros-connection').map((e) => ({
     id: e.id,
@@ -134,6 +164,7 @@ export async function addNode(
     node_name: string;
     from: string;
     namespace?: string;
+    plugins?: string[];
     system_name?: string;
     from_file?: string;
   }
@@ -151,6 +182,7 @@ export async function addNode(
     }
     const args: Record<string, string> = { nodeName: p.node_name, from: p.from };
     if (p.namespace) args.namespace = p.namespace;
+    if (p.plugins && p.plugins.length > 0) args.plugins = p.plugins.join(',');
     await runOperation(bridge, s, { kind: 'createNode', elementTypeId: 'node:ros-node', args });
     const { changed, graph, markers } = await commit(bridge, s);
     const node = findNode(graph, p.node_name);
@@ -159,6 +191,43 @@ export async function addNode(
     }
     const m = summarizeMarkers(markers);
     return { success: m.errors.length === 0, file: s.file, created: !s.existed, changed, node: describeNode(node), ...m };
+  });
+}
+
+export async function attachPlugins(
+  bridge: Bridge,
+  p: { system_path: string; node: string; slot: string; plugins: string[] }
+): Promise<ToolOutcome> {
+  return withSystem(bridge, p.system_path, true, async (s) => {
+    const node = findNode(s.graph, p.node);
+    if (!node) {
+      return fail(s, `Unknown node '${p.node}'.`, { nodes: systemNodes(s.graph).map((n) => n.args?.nodeName) });
+    }
+    const slots = nodeSlots(node);
+    if (!slots.some((sl) => sl.slot === p.slot)) {
+      return fail(s, `Node '${p.node}' (from ${node.args?.from}) has no plugin slot '${p.slot}'.`, { slots });
+    }
+    await runOperation(bridge, s, {
+      kind: 'editRosProperty',
+      elementId: p.node,
+      property: 'slot',
+      key: p.slot,
+      value: p.plugins.join(','),
+    });
+    const { changed, graph, markers } = await commit(bridge, s);
+    const after = findNode(graph, p.node);
+    const m = summarizeMarkers(markers);
+    const attached = after ? nodeSlots(after).find((sl) => sl.slot === p.slot) : undefined;
+    const missing = p.plugins.filter(
+      (ref) => !(attached?.plugins || []).some((a) => a === ref || a.endsWith(`.${ref}`))
+    );
+    if (missing.length > 0) {
+      return fail(s, `Plugin(s) not found in the workspace: ${missing.join(', ')}. Name them as "<package>.<Plugin>".`, {
+        slot: attached,
+        ...m,
+      });
+    }
+    return { success: m.errors.length === 0, file: s.file, changed, node: after ? describeNode(after) : undefined, ...m };
   });
 }
 
@@ -234,8 +303,13 @@ export async function connectInterfaces(
   p: { system_path: string; from: string; to: string }
 ): Promise<ToolOutcome> {
   return withSystem(bridge, p.system_path, true, async (s) => {
-    const src = findPort(s.graph, p.from);
-    const tgt = findPort(s.graph, p.to);
+    const sources = findPorts(s.graph, p.from);
+    const targets = findPorts(s.graph, p.to);
+    // Of ports sharing a name, take a pair of kinds that can be connected ("from" as the emitter first).
+    const pairs = sources
+      .flatMap((a) => targets.filter((b) => PARTNER_KIND[a.type] === b.type).map((b) => [a, b]))
+      .sort(([a], [b]) => Number(!/:(pub|ss|as)$/.test(a.type)) - Number(!/:(pub|ss|as)$/.test(b.type)));
+    const [src, tgt] = pairs[0] || [sources[0], targets[0]];
     if (!src || !tgt) {
       const available = systemNodes(s.graph).flatMap((n) => (describeNode(n).interfaces as { ref: string }[]).map((i) => i.ref));
       return fail(s, `Unknown interface ${!src ? `'${p.from}'` : `'${p.to}'`}; use "<node>.<interface>".`, { available });
@@ -256,10 +330,70 @@ export async function connectInterfaces(
   });
 }
 
+const INTERFACE_KINDS = ['pub', 'sub', 'ss', 'sc', 'as', 'ac'] as const;
+
+export async function addInterface(
+  bridge: Bridge,
+  p: {
+    system_path: string;
+    node: string;
+    interface: string;
+    exposed_name?: string;
+    kind?: (typeof INTERFACE_KINDS)[number];
+  }
+): Promise<ToolOutcome> {
+  return withSystem(bridge, p.system_path, true, async (s) => {
+    const node = findNode(s.graph, p.node);
+    if (!node) return fail(s, `Unknown node '${p.node}'.`, { nodes: systemNodes(s.graph).map((n) => n.args?.nodeName) });
+    const exposed = p.exposed_name || p.interface;
+    // A port the file does not list yet carries a synthetic "__port__" id.
+    const listed = (port: GModelElement) => !String(port.id).includes('__port__');
+    const taken = portsOf(node).find((x) => listed(x) && x.args?.interfaceName === exposed);
+    if (taken) {
+      return fail(s, `'${p.node}.${exposed}' is already listed in the system.`, { node: describeNode(node) });
+    }
+    const declared = portsOf(node).filter(
+      (x) => !listed(x) && x.args?.interfaceName === p.interface && (!p.kind || x.type === `port:${p.kind}`)
+    );
+    if (declared.length === 0) {
+      return fail(s, `Node '${p.node}' has no unlisted ${p.kind ? `'${p.kind}' ` : ''}interface '${p.interface}'.`, { node: describeNode(node) });
+    }
+    if (declared.length > 1) {
+      return fail(s, `'${p.interface}' names several interfaces of '${p.node}'; pass kind (${declared.map((x) => x.type.slice(5)).join(' or ')}).`);
+    }
+    const kind = declared[0].type.slice(5);
+    await runOperation(bridge, s, {
+      kind: 'editRosProperty', elementId: p.node, property: 'exposeInterface', key: p.interface, value: exposed, valueType: kind,
+    });
+    const { changed, graph, markers } = await commit(bridge, s);
+    const after = findNode(graph, p.node);
+    const made = after && portsOf(after).find((x) => listed(x) && x.type === `port:${kind}` && x.args?.interfaceName === exposed);
+    const m = summarizeMarkers(markers);
+    if (!after || !made) return fail(s, `The server did not list '${p.node}.${exposed}'.`, m);
+    return {
+      success: m.errors.length === 0,
+      file: s.file,
+      changed,
+      interface: { ref: `${p.node}.${exposed}`, declared: p.interface, kind: PORT_KIND[made.type], type: made.args?.specName },
+      ...m,
+    };
+  });
+}
+
+/** The server prints a list as `[a, b]`, so lists are compared without quotes and spacing. */
+function sameParameterValue(shown: string, wanted: string): boolean {
+  if (shown === wanted) return true;
+  if (!wanted.trim().startsWith('[')) return false;
+  const bare = (text: string) => text.replace(/["'\s]/g, '');
+  return bare(shown) === bare(wanted);
+}
+
 export async function setParameter(
   bridge: Bridge,
-  p: { system_path: string; node: string; parameter: string; value: string; type_hint?: string }
+  p: { system_path: string; node: string; parameter: string; value: string | unknown[]; type_hint?: string }
 ): Promise<ToolOutcome> {
+  // The server reads a list from its text form; JSON keeps commas and quotes inside items intact.
+  const value = Array.isArray(p.value) ? JSON.stringify(p.value) : p.value;
   return withSystem(bridge, p.system_path, true, async (s) => {
     const node = findNode(s.graph, p.node);
     if (!node) return fail(s, `Unknown node '${p.node}'.`, { nodes: systemNodes(s.graph).map((n) => n.args?.nodeName) });
@@ -268,7 +402,7 @@ export async function setParameter(
       return fail(s, `Parameter '${p.parameter}' is not declared by the node type of '${p.node}'.`, { parameters: declared });
     }
     await runOperation(bridge, s, {
-      kind: 'editRosProperty', elementId: p.node, property: 'parameter', key: p.parameter, value: p.value,
+      kind: 'editRosProperty', elementId: p.node, property: 'parameter', key: p.parameter, value,
       ...(p.type_hint ? { valueType: p.type_hint } : {}),
     });
     const { changed, graph, markers } = await commit(bridge, s);
@@ -278,7 +412,7 @@ export async function setParameter(
     if (!(p.parameter in params)) {
       return fail(s, `Parameter '${p.parameter}' is not declared by the node type of '${p.node}'.`, { parameters: params, ...m });
     }
-    if (!changed && params[p.parameter] !== p.value) {
+    if (!changed && !sameParameterValue(params[p.parameter], value)) {
       return fail(s, `The server did not set '${p.node}.${p.parameter}'.`, { parameters: params, ...m });
     }
     return { success: m.errors.length === 0, file: s.file, changed, parameter: { node: p.node, name: p.parameter, value: params[p.parameter] }, ...m };
@@ -436,7 +570,7 @@ export async function exportSystemDiagram(
     const m = summarizeMarkers(markers);
     return {
       success: true, file: s.file, svgPath: out, bytes: Buffer.byteLength(svg),
-      nodes: systemNodes(s.graph).map((n) => describeNode(n)),
+      nodes: allNodes(s.graph).map(({ node, prefix }) => describeNode(node, prefix)),
       connections: connections(s.graph).map(({ from, to }) => ({ from, to })),
       processes: processes(s.graph).map(({ name, threads, nodes }) => ({ name, threads, nodes })),
       ...m,
@@ -459,10 +593,23 @@ export function registerSystemTools(server: McpServer, getBridge: () => Bridge =
       node_name: z.string().describe('Instance name in the system, e.g. "lidar".'),
       from: z.string().describe('Node type as "<package>.<node>", e.g. "nav_pkg.lidar_node" (package and node names from the .ros2 model).'),
       namespace: z.string().optional().describe('Optional ROS namespace for this instance.'),
+      plugins: z.array(z.string()).optional().describe('Optional plugins to attach (e.g. ["my_plugins.StraightLine"]); each goes to the first slot whose base it implements. Use ros_attach_plugins to choose the slot.'),
       system_name: z.string().optional().describe('Optional system name (defaults to the file name for a new file).'),
       from_file: z.string().optional().describe('Optional launch file path for `fromFile:` (recommended for valid Xtext models, e.g. "my_bringup/launch/app.launch.py").'),
     },
     async (p) => asResult(await addNode(getBridge(), p))
+  );
+
+  server.tool(
+    'ros_attach_plugins',
+    'Sets the plugins attached to one plugin slot of a node instance in a .rossystem (`slots: <slot>: [pkg.Plugin, ...]`), replacing the slot\'s current list; an empty list detaches all and the host falls back to the slot default. Each plugin must implement the slot\'s base, and a slot without `multiple` takes one plugin; the result lists validation errors. ros_add_node returns each node\'s slots.',
+    {
+      system_path: systemPath,
+      node: z.string().describe('Node instance name, e.g. "planner".'),
+      slot: z.string().describe('Slot name declared by the node type, e.g. "planner".'),
+      plugins: z.array(z.string()).describe('Plugins as "<package>.<Plugin>", in load order, e.g. ["demo_planners.Smooth"].'),
+    },
+    async (p) => asResult(await attachPlugins(getBridge(), p))
   );
 
   server.tool(
@@ -500,6 +647,19 @@ export function registerSystemTools(server: McpServer, getBridge: () => Bridge =
   );
 
   server.tool(
+    'ros_add_interface',
+    'Lists an interface of a node instance in the "interfaces:" section of a .rossystem, so the system (and systems that include it) can use it without a connection, optionally under another exposed name. The interface must be declared by the node type or an attached plugin. An exposed name that differs from the declared one renames the interface at launch only for interfaces that a connection uses.',
+    {
+      system_path: systemPath,
+      node: z.string().describe('Node instance name, e.g. "lidar".'),
+      interface: z.string().describe('Interface name as declared in the .ros2 model, e.g. "scan".'),
+      exposed_name: z.string().optional().describe('Name to list it under (default: the declared name).'),
+      kind: z.enum(INTERFACE_KINDS).optional().describe('Needed when the name is shared by interfaces of different kinds.'),
+    },
+    async (p) => asResult(await addInterface(getBridge(), p))
+  );
+
+  server.tool(
     'ros_auto_connect',
     'Proposes connections for the node instances of a .rossystem (including interfaces declared inside its subsystems) and adds the chosen ones. The RECEIVER port decides: every subscriber / service client / action client lists ranked candidate emitters (publisher / server) of a compatible kind and equal message type, with evidence and a tier (remap > directed-remap > contract > fuzzy > type-unique > type-ambiguous); at most one candidate per receiver is preselected. A service/action client takes exactly one server; a subscriber may take several publishers when each is chosen explicitly. Emitters are only a read-only fan-out summary. Default is a DRY RUN (nothing written) returning receivers, emitterSummary, alreadyConnected, skipped and the preselected ids. Then call with apply: true and connections: [candidate ids] (default: the preselected ones); the result lists applied ids, rejected ids with the server\'s reason, and validation errors/warnings. All rules run on the Java/Xtext model server.',
     {
@@ -518,7 +678,9 @@ export function registerSystemTools(server: McpServer, getBridge: () => Bridge =
       system_path: systemPath,
       node: z.string().describe('Node instance name, e.g. "lidar".'),
       parameter: z.string().describe('Parameter name as declared in the .ros2 model, e.g. "frame_id".'),
-      value: z.string().describe('Value literal, e.g. "laser_link", "10", "0.5", "true".'),
+      value: z
+        .union([z.string(), z.array(z.union([z.string(), z.number(), z.boolean()]))])
+        .describe('Value literal, e.g. "laser_link", "10", "0.5", "true". For an array parameter pass a list, e.g. ["a", "b"].'),
       type_hint: z.enum(['string', 'integer', 'double', 'boolean']).optional().describe('Optional literal type hint.'),
     },
     async (p) => asResult(await setParameter(getBridge(), p))
