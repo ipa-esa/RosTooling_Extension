@@ -14,7 +14,7 @@
         },
         {
           "comment": "Top-level identifier or primary system keywords",
-          "begin": "^(\\s*)(fromFile|nodes|threads|from|slots|processes|subSystems|interfaces|parameters|connections|namespace|[a-zA-Z][a-zA-Z0-9_]*):\\s*(?=#|$)",
+          "begin": "^(\\s*)(fromFile|launchArguments|nodes|threads|from|slots|processes|subSystems|interfaces|parameters|connections|namespace|[a-zA-Z][a-zA-Z0-9_]*):\\s*(?=#|$)",
           "beginCaptures": {
             "2": { "name": "entity.name.class.ros2" }
           },
@@ -30,7 +30,7 @@
       "patterns": [
         {
           "comment": "Restricted Keywords: Block starters",
-          "begin": "^(\\s*)((nodes|processes|subSystems|interfaces|parameters|connections):)\\s*(?=#|$)",
+          "begin": "^(\\s*)((launchArguments|nodes|processes|subSystems|interfaces|parameters|connections):)\\s*(?=#|$)",
           "beginCaptures": {
             "2": { "name": "keyword.control.rossystem" }
           },
