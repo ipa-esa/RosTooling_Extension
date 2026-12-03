@@ -5,8 +5,6 @@ All notable changes to the "rostooling-languages" extension will be documented i
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
 ## [2.6.0] - 2026-12-02
 
 Bundles RosTooling 3.6.0 (see its changelog for the language and generator changes, including `launchArguments:` on `fromFile:` systems and fixed-size arrays in `.ros` specs). Models written for 2.5.x open and validate as before.
