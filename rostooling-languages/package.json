@@ -6,6 +6,7 @@
   "publisher": "RosTooling",
   "icon": "images/RosTooling_Logo.png",
   "license": "Apache-2.0",
+  "homepage": "https://ipa-esa.github.io/RosTooling.github.io/",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ipa-esa/RosTooling_Extension.git",
