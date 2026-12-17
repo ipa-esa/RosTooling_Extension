@@ -1,0 +1,48 @@
+{
+  "repo_name": "RosTooling_Extension",
+  "repo_description": "VS Code extension (TypeScript, Gradle) for the RosTooling DSLs: bundles the RosTooling language server jar and adds RosTooling Studio (webview diagram editor with a GLSP bridge), the MCP server, the model catalogue, the plugin manager, the agent skill installer, ROS 2 package generation/build commands and Open VSX packaging.",
+  "sibling_repo": "ipa-esa/RosTooling",
+  "sibling_description": "Eclipse Xtext/EMF toolchain (Java, Maven/Tycho) defining the RosTooling DSLs: metamodels, grammars, scoping and validation, the language server, code generators, the GLSP diagram server, Sirius viewpoints and the plugin architecture.",
+  "routing_rules": [
+    "This repository builds on RosTooling and bundles its language server jar. Text produced by the language server (completion proposals, hover, diagnostics wording, validation rules, formatting) and grammar, metamodel, generator output or GLSP server behaviour belong in the sibling repository ipa-esa/RosTooling, even when the reporter noticed them in VS Code.",
+    "How VS Code shows or drives things belongs HERE: the Studio webview, commands, the MCP server and its tools, the catalogue, the plugin manager, the agent skill installer, installing the vsix and Open VSX."
+  ],
+  "integration_branch": "devel",
+  "sensitive_paths": [
+    ".github/",
+    ".devcontainer/",
+    "build.gradle",
+    "settings.gradle",
+    "gradle.properties",
+    "gradle/",
+    "gradlew",
+    "gradlew.bat",
+    "rostooling-languages/package.json",
+    "rostooling-languages/package-lock.json",
+    "rostooling-languages/build.gradle",
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".opencode/",
+    ".claude/",
+    ".agents/"
+  ],
+  "test_markers": [
+    "/src/test/",
+    ".test.ts",
+    "/test/",
+    "Test.java"
+  ],
+  "areas": {
+    "area:studio-gui": "RosTooling Studio webview: system/component/communication views",
+    "area:glsp-bridge": "GLSP client bridge and diagram rendering in VS Code",
+    "area:lsp-client": "Language-server integration and the bundled server jar",
+    "area:mcp": "MCP server and its tools (package, system, plugin tools)",
+    "area:agent-skills": "Agent skill installer and agent-facing instructions",
+    "area:catalogue": "Model catalogue indexing and read-only core models",
+    "area:plugin-manager": "Plugin tree view, trust store and plugin paths",
+    "area:codegen-build": "ROS 2 package generation and colcon build commands",
+    "area:packaging": "Gradle build, vsix packaging, Open VSX publishing",
+    "area:build-ci": "CI workflows and release tooling",
+    "area:docs": "Documentation, README, changelog"
+  }
+}

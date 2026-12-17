@@ -1,0 +1,115 @@
+name: PR bot
+
+# SECURITY: this uses `pull_request_target`, so the workflow and the bot scripts
+# run from the BASE branch (devel or the default branch), never from the PR. A
+# pull request therefore cannot change the code that holds a token.
+#
+# Two jobs with separate powers:
+#   analyze  holds the model token but only READ permissions. The model may look
+#            at the base branch through read-only tools; it can write nothing.
+#   publish  holds the WRITE token but no model token and no repository checkout.
+#            It re-validates the analysis (untrusted) before writing anything.
+#
+# Rules that must stay true:
+#   - never check out or run the PR head
+#   - never interpolate PR fields (title, body, branch) into a shell command
+#   - keep write permissions out of the analyze job and secrets out of publish
+# Fork PRs are skipped (job condition and in the script). Only PRs into the
+# repository's default branch or `devel` are handled, whatever the default
+# branch is called (esa/main, main, ...); the script checks this again.
+on:
+  pull_request_target:
+    types: [opened, ready_for_review, reopened]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number to (re)run the bot on
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: pr-bot-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: false
+
+jobs:
+  analyze:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      ((github.event.pull_request.base.ref == github.event.repository.default_branch ||
+        github.event.pull_request.base.ref == 'devel') &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       !github.event.pull_request.draft &&
+       github.event.pull_request.user.type != 'Bot' &&
+       github.actor != 'github-actions[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      analysis: ${{ steps.run.outputs.analysis }}
+    steps:
+      - name: Find the PR base branch
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
+        run: |
+          echo "ref=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .base.ref)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout bot files (trusted ref of this workflow)
+        uses: actions/checkout@v4
+        with:
+          path: bot
+          sparse-checkout: |
+            .github/triage
+            .github/pr-bot
+          persist-credentials: false
+
+      - name: Checkout the BASE branch for the read-only tools
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.base.outputs.ref }}
+          path: repo
+          persist-credentials: false
+
+      - name: Analyze the PR
+        id: run
+        run: python3 bot/.github/pr-bot/pr_bot.py analyze --repo-root repo
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr }}
+          FHGENIE_API_TOKEN: ${{ secrets.FHGENIE_API_TOKEN }}
+          FHGENIE_BASE_URL: ${{ vars.FHGENIE_BASE_URL }}
+          FHGENIE_MODEL: ${{ vars.FHGENIE_MODEL }}
+          FHGENIE_PR_REASONING: ${{ vars.FHGENIE_PR_REASONING }}
+          FHGENIE_PR_TIMEOUT: ${{ vars.FHGENIE_PR_TIMEOUT }}
+          FHGENIE_PR_TOOLS: ${{ vars.FHGENIE_PR_TOOLS }}
+
+  publish:
+    needs: analyze
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout bot files (trusted ref of this workflow)
+        uses: actions/checkout@v4
+        with:
+          path: bot
+          sparse-checkout: |
+            .github/triage
+            .github/pr-bot
+          persist-credentials: false
+
+      - name: Publish description, comment and labels
+        run: python3 bot/.github/pr-bot/pr_bot.py publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr }}
+          ANALYSIS: ${{ needs.analyze.outputs.analysis }}
+          FHGENIE_MODEL: ${{ vars.FHGENIE_MODEL }}
