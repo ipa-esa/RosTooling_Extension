@@ -1,0 +1,44 @@
+name: Issue triage
+
+# Releases only: `issues` and `issue_comment` events always run the workflow
+# from the default branch, so devel / SNAPSHOT work is never triaged.
+on:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+concurrency:
+  group: triage-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  triage:
+    # Cheap guards here; the script re-checks everything (bot author, PR, closed,
+    # needs-info + reporter-only for comments).
+    if: >-
+      github.event.sender.type != 'Bot' &&
+      github.actor != 'github-actions[bot]' &&
+      !github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout triage files only
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/triage
+          persist-credentials: false
+
+      - name: Run triage
+        run: python3 .github/triage/triage.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FHGENIE_API_TOKEN: ${{ secrets.FHGENIE_API_TOKEN }}
+          FHGENIE_BASE_URL: ${{ vars.FHGENIE_BASE_URL }}
+          FHGENIE_MODEL: ${{ vars.FHGENIE_MODEL }}
+          FHGENIE_REASONING: ${{ vars.FHGENIE_REASONING }}
